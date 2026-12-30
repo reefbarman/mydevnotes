@@ -14,7 +14,6 @@ interface MarkdownEditorProps {
   compact?: boolean;
 }
 
-const MAX_IMAGE_BYTES = 1_500_000;
 const SUPPORTED_IMAGE_TYPES = new Set([
   "image/png",
   "image/jpeg",
@@ -22,35 +21,6 @@ const SUPPORTED_IMAGE_TYPES = new Set([
   "image/webp",
   "image/bmp",
 ]);
-
-async function prepareImage(file: File): Promise<Blob> {
-  if (file.size <= MAX_IMAGE_BYTES) return file;
-  // Don't flatten animated images just to meet the storage limit.
-  if (file.type === "image/gif" || file.type === "image/webp") {
-    throw new Error("GIF and WebP images must be under 1.5 MB.");
-  }
-
-  const bitmap = await createImageBitmap(file);
-  try {
-    const canvas = document.createElement("canvas");
-    const context = canvas.getContext("2d");
-    if (!context) throw new Error("Could not resize the image.");
-    const longest = Math.max(bitmap.width, bitmap.height);
-    for (let edge = Math.min(longest, 4096); edge >= 1; edge *= 0.75) {
-      canvas.width = Math.max(1, Math.round((bitmap.width * edge) / longest));
-      canvas.height = Math.max(1, Math.round((bitmap.height * edge) / longest));
-      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-      const blob = await new Promise<Blob | null>((resolve) =>
-        canvas.toBlob(resolve, "image/webp", 0.92),
-      );
-      if (!blob) break;
-      if (blob.size <= MAX_IMAGE_BYTES) return blob;
-    }
-    throw new Error("Could not shrink the image to 1.5 MB. Try cropping it.");
-  } finally {
-    bitmap.close();
-  }
-}
 
 function readFileAsDataUrl(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -206,15 +176,11 @@ export function MarkdownEditor({
       const snippets: string[] = [];
       for (const [index, file] of images.entries()) {
         try {
-          const dataUrl = await readFileAsDataUrl(await prepareImage(file));
+          const dataUrl = await readFileAsDataUrl(file);
           const id = getAttachmentId(dataUrl);
           snippets.push(`![${imageAltText(file, index)}](attachment:${id})`);
-        } catch (error) {
-          setImageError(
-            error instanceof Error && !(error instanceof DOMException)
-              ? error.message
-              : "Could not read the image. Try copying it again.",
-          );
+        } catch {
+          setImageError("Could not read the image. Try copying it again.");
         }
       }
       if (snippets.length) insertText(`${snippets.join("\n\n")}\n`);
