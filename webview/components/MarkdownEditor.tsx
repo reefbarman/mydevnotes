@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 
 import { Icon, type IconName } from "./ui/Icon";
 
@@ -23,11 +23,40 @@ const SUPPORTED_IMAGE_TYPES = new Set([
   "image/bmp",
 ]);
 
-function readFileAsDataUrl(file: File): Promise<string> {
+async function prepareImage(file: File): Promise<Blob> {
+  if (file.size <= MAX_IMAGE_BYTES) return file;
+  // Don't flatten animated images just to meet the storage limit.
+  if (file.type === "image/gif" || file.type === "image/webp") {
+    throw new Error("GIF and WebP images must be under 1.5 MB.");
+  }
+
+  const bitmap = await createImageBitmap(file);
+  try {
+    const canvas = document.createElement("canvas");
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("Could not resize the image.");
+    const longest = Math.max(bitmap.width, bitmap.height);
+    for (let edge = Math.min(longest, 4096); edge >= 1; edge *= 0.75) {
+      canvas.width = Math.max(1, Math.round((bitmap.width * edge) / longest));
+      canvas.height = Math.max(1, Math.round((bitmap.height * edge) / longest));
+      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, "image/webp", 0.92),
+      );
+      if (!blob) break;
+      if (blob.size <= MAX_IMAGE_BYTES) return blob;
+    }
+    throw new Error("Could not shrink the image to 1.5 MB. Try cropping it.");
+  } finally {
+    bitmap.close();
+  }
+}
+
+function readFileAsDataUrl(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(reader.error);
+    reader.onerror = reader.onabort = () => reject(reader.error);
     reader.readAsDataURL(file);
   });
 }
@@ -60,6 +89,8 @@ export function MarkdownEditor({
   const attachmentsRef = useRef(new Map<string, string>());
   const attachmentIdsByDataUrlRef = useRef(new Map<string, string>());
   const nextAttachmentIdRef = useRef(1);
+  const [pendingImages, setPendingImages] = useState(0);
+  const [imageError, setImageError] = useState("");
 
   const getAttachmentId = (dataUrl: string) => {
     const existing = attachmentIdsByDataUrlRef.current.get(dataUrl);
@@ -128,7 +159,8 @@ export function MarkdownEditor({
     if (!el) return;
     const start = el.selectionStart;
     const end = el.selectionEnd;
-    const next = editorValue.slice(0, start) + text + editorValue.slice(end);
+    // Image conversion can finish after another edit or paste.
+    const next = el.value.slice(0, start) + text + el.value.slice(end);
     updateValue(next, start + cursorOffset);
   };
 
@@ -167,22 +199,28 @@ export function MarkdownEditor({
     updateValue(next, lineStart, lineStart + replacement.length);
   };
 
-  const insertImages = async (files: FileList | File[]) => {
-    const images = Array.from(files).filter(
-      (file) => isImageFile(file) && file.size <= MAX_IMAGE_BYTES,
-    );
-    if (images.length === 0) return false;
-
-    const snippets = await Promise.all(
-      images.map(async (file, index) => {
-        const dataUrl = await readFileAsDataUrl(file);
-        const id = getAttachmentId(dataUrl);
-        return `![${imageAltText(file, index)}](attachment:${id})`;
-      }),
-    );
-
-    insertText(`${snippets.join("\n\n")}\n`, snippets.join("\n\n").length + 1);
-    return true;
+  const insertImages = async (images: File[]) => {
+    setImageError("");
+    setPendingImages((count) => count + 1);
+    try {
+      const snippets: string[] = [];
+      for (const [index, file] of images.entries()) {
+        try {
+          const dataUrl = await readFileAsDataUrl(await prepareImage(file));
+          const id = getAttachmentId(dataUrl);
+          snippets.push(`![${imageAltText(file, index)}](attachment:${id})`);
+        } catch (error) {
+          setImageError(
+            error instanceof Error && !(error instanceof DOMException)
+              ? error.message
+              : "Could not read the image. Try copying it again.",
+          );
+        }
+      }
+      if (snippets.length) insertText(`${snippets.join("\n\n")}\n`);
+    } finally {
+      setPendingImages((count) => count - 1);
+    }
   };
 
   const toolbarButton = (
@@ -284,12 +322,19 @@ export function MarkdownEditor({
           }
           if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
             e.preventDefault();
-            onCommit();
+            if (!pendingImages) onCommit();
           }
         }}
       />
+      {imageError && (
+        <div role="alert" style={{ color: "var(--mdn-danger)" }}>
+          {imageError}
+        </div>
+      )}
       <div class="markdown-editor-footer">
-        <span class="markdown-editor-hint">⌘/Ctrl+Enter to save</span>
+        <span class="markdown-editor-hint">
+          {pendingImages ? "Adding image..." : "⌘/Ctrl+Enter to save"}
+        </span>
         <div class="markdown-editor-actions">
           <button
             type="button"
@@ -301,6 +346,7 @@ export function MarkdownEditor({
           <button
             type="button"
             class="markdown-editor-primary"
+            disabled={pendingImages > 0}
             onClick={onCommit}
           >
             {commitLabel}
