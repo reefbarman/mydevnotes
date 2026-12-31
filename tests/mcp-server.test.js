@@ -241,8 +241,8 @@ test("MCP read tools return images and edits preserve attachment placeholders", 
   });
 
   assert.equal(
-    fullNoteResult.content[0].text,
-    `Note (id: note-1):\n${"Long reference text ".repeat(8)}![reference](attachment:img-1) ![demo](attachment:img-2)\n\nNote (id: note-2):\nSecond reference ![other](attachment:img-1)`,
+    fullNoteResult.content[0].text.replace(/ \[created [^\]]+\]/g, ""),
+    `Project: workspace (${workspace})\nNote (id: note-1):\n${"Long reference text ".repeat(8)}![reference](attachment:img-1) ![demo](attachment:img-2)\n\nNote (id: note-2):\nSecond reference ![other](attachment:img-1)`,
   );
 
   const partialNoteResult = await client.callTool({

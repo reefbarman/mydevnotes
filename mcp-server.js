@@ -194,6 +194,30 @@ function readState(scope = "project") {
   return migrateState(state ?? emptyState(), scope);
 }
 
+function scopeLabel(scope) {
+  if (scope === "global") return "Global scope";
+  const project = `Project: ${path.basename(workspaceKey) || workspaceKey} (${workspaceKey})`;
+  return scope === "all" ? `${project} and global scope` : project;
+}
+
+/** Start a response with the data it covers, so a wrong project is obvious. */
+function labelled(scope, response) {
+  const [first, ...rest] = response.content;
+  return {
+    ...response,
+    content: [
+      { ...first, text: `${scopeLabel(scope)}\n${first.text}` },
+      ...rest,
+    ],
+  };
+}
+
+/** Build a labelled response from the current state. */
+async function viewState(scope, view) {
+  await prepareScope(scope);
+  return labelled(scope, view(readState(scope)));
+}
+
 /**
  * Apply `change` to freshly read state while holding the file lock, and save
  * unless the response it returns is an error. `change` must be synchronous.
@@ -201,21 +225,44 @@ function readState(scope = "project") {
 async function updateState(scope, change) {
   await prepareScope(scope);
   const key = stateKey(scope);
-  return updateDataFile(GLOBAL_FILE, (data) => {
-    const state = migrateState(
-      getScopeState(data, key) ?? emptyState(),
-      scope,
-    );
-    const response = change(state);
-    if (!response.isError) {
+  const response = updateDataFile(GLOBAL_FILE, (data) => {
+    const state = migrateState(getScopeState(data, key) ?? emptyState(), scope);
+    const result = change(state);
+    if (!result.isError) {
       data[key] = migrateState(state, scope);
     }
-    return response;
+    return result;
   });
+  return labelled(scope, response);
 }
 
 function generateId() {
   return Date.now().toString(36) + Math.random().toString(36).substring(2, 9);
+}
+
+/** Local calendar date, or undefined if the timestamp is missing or invalid. */
+function formatDate(timestamp) {
+  const date = new Date(timestamp ?? NaN);
+  if (Number.isNaN(date.getTime())) return undefined;
+  const pad = (value) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+/** e.g. ` [created 2026-01-02, updated 2026-01-03]` */
+function dates(timestamps) {
+  const parts = Object.entries(timestamps).flatMap(([label, timestamp]) => {
+    const date = formatDate(timestamp);
+    return date ? [`${label} ${date}`] : [];
+  });
+  return parts.length ? ` [${parts.join(", ")}]` : "";
+}
+
+function todoDates(todo) {
+  return dates({ created: todo.createdAt, completed: todo.completedAt });
+}
+
+function noteDates(note) {
+  return dates({ created: note.createdAt, updated: note.updatedAt });
 }
 
 /** Single-line, image-free summary for lists and messages. */
@@ -341,15 +388,26 @@ function isValidBase64(data) {
   );
 }
 
-function extractMarkdownImages(markdown, attachments, source = {}) {
+/**
+ * Replace embedded images with short references. `spans`, if given, collects
+ * where each replacement sits, to map visible text back to stored text.
+ */
+function extractMarkdownImages(markdown, attachments, source = {}, spans = []) {
   let imageIndex = 0;
+  let removed = 0;
   return markdown.replace(
     DATA_IMAGE_MARKDOWN_RE,
-    (_match, alt, mimeType, data) => {
+    (match, alt, mimeType, data, offset) => {
+      const replaceWith = (text) => {
+        const start = offset - removed;
+        removed += match.length - text.length;
+        spans.push({ start, end: start + text.length, removed });
+        return text;
+      };
       if (!isValidBase64(data)) {
-        return alt
-          ? `[invalid embedded image: ${alt}]`
-          : "[invalid embedded image]";
+        return replaceWith(
+          alt ? `[invalid embedded image: ${alt}]` : "[invalid embedded image]",
+        );
       }
       const id = `img-${++imageIndex}`;
       attachments.push({
@@ -362,7 +420,7 @@ function extractMarkdownImages(markdown, attachments, source = {}) {
         data,
         ...source,
       });
-      return `![${alt}](attachment:${id})`;
+      return replaceWith(`![${alt}](attachment:${id})`);
     },
   );
 }
@@ -385,11 +443,8 @@ function unknownImageRefs(markdown, existingMarkdown = "") {
   ];
 }
 
-/** Replace an item's text, restoring its embedded images from references. */
-function editMarkdown(newMarkdown, existingMarkdown) {
-  if (!newMarkdown.trim()) {
-    return { error: "new text is blank; use the delete tool to remove it" };
-  }
+/** Turn image references back into the embedded images they were read from. */
+function restoreImages(newMarkdown, existingMarkdown) {
   const unknown = unknownImageRefs(newMarkdown, existingMarkdown);
   if (unknown.length > 0) {
     return {
@@ -407,6 +462,71 @@ function editMarkdown(newMarkdown, existingMarkdown) {
         : match;
     }),
   };
+}
+
+/** Replace an item's text, restoring its embedded images from references. */
+function editMarkdown(newMarkdown, existingMarkdown) {
+  if (!newMarkdown.trim()) {
+    return { error: "new text is blank; use the delete tool to remove it" };
+  }
+  return restoreImages(newMarkdown, existingMarkdown);
+}
+
+/** Map an offset in visible text to stored text; undefined inside an image. */
+function storedOffset(spans, offset) {
+  let removed = 0;
+  for (const span of spans) {
+    if (offset <= span.start) break;
+    if (offset < span.end) return undefined;
+    removed = span.removed;
+  }
+  return offset + removed;
+}
+
+/**
+ * Replace the one place `oldText` appears in the text agents see. Everything
+ * else is kept byte for byte, including embedded images.
+ */
+function replacePassage(markdown, oldText, newText) {
+  if (!oldText) {
+    return { error: "old_text is empty" };
+  }
+  const spans = [];
+  const visible = extractMarkdownImages(markdown, [], {}, spans);
+  const index = visible.indexOf(oldText);
+  if (index === -1) {
+    return {
+      error:
+        "old_text was not found; copy it exactly from get_note, including case and line breaks",
+    };
+  }
+  if (visible.indexOf(oldText, index + 1) !== -1) {
+    return {
+      error:
+        "old_text appears more than once; include more surrounding text to make it unique",
+    };
+  }
+  const start = storedOffset(spans, index);
+  const end = storedOffset(spans, index + oldText.length);
+  if (start === undefined || end === undefined) {
+    return {
+      error: "old_text cuts through an image reference; include all of it",
+    };
+  }
+  const replacement = restoreImages(newText, markdown);
+  if (replacement.error) return replacement;
+  const text =
+    markdown.slice(0, start) + replacement.text + markdown.slice(end);
+  if (!text.trim()) {
+    return { error: "the note would be blank; use delete_note to remove it" };
+  }
+  return { text };
+}
+
+function imageData(markdown) {
+  const images = [];
+  extractMarkdownImages(markdown, images);
+  return images.map(({ data }) => data).join();
 }
 
 /** Images can't be attached by reference when adding, so say so. */
@@ -433,7 +553,7 @@ function formatTodos(
         const snoozed = todo.snoozedUntil
           ? ` [snoozed until ${new Date(todo.snoozedUntil).toLocaleString()}]`
           : "";
-        return `  - ${todo.text}${groupTag}${current}${snoozed} (id: ${todo.id})`;
+        return `  - ${todo.text}${groupTag}${current}${snoozed} (id: ${todo.id})${todoDates(todo)}`;
       })
       .join("\n");
   }
@@ -457,7 +577,9 @@ function formatTodos(
       const snoozed = todo.snoozedUntil
         ? ` [snoozed until ${new Date(todo.snoozedUntil).toLocaleString()}]`
         : "";
-      lines.push(`  - ${todo.text}${current}${snoozed} (id: ${todo.id})`);
+      lines.push(
+        `  - ${todo.text}${current}${snoozed} (id: ${todo.id})${todoDates(todo)}`,
+      );
     }
   }
   return lines.join("\n");
@@ -544,7 +666,7 @@ const server = new McpServer(
   },
   {
     instructions:
-      "My Dev Notes is the user's persistent TODO/task-list and notes store, with project-scoped and global data. When the user refers to 'my TODOs', 'my task list', 'my dev notes', 'my notes', or asks to list, add, update, complete, snooze, move, or delete them, use this server's tools unless the context clearly identifies source-code TODO comments or another task tracker. Project scope is the default and uses the current workspace; global scope is visible across workspaces. List items first when an exact id is not already known, then prefer ids for updates. list_notes only returns previews: use get_note to read a note's full content, and always do so before editing one.",
+      "My Dev Notes is the user's persistent TODO/task-list and notes store, with project-scoped and global data. When the user refers to 'my TODOs', 'my task list', 'my dev notes', 'my notes', or asks to list, add, update, complete, snooze, move, or delete them, use this server's tools unless the context clearly identifies source-code TODO comments or another task tracker. Project scope is the default and uses the current workspace; global scope is visible across workspaces. Use search or a list tool first when an exact id is not already known, then prefer ids for updates. Results start with the project or scope they cover; check it is the one the user means. list_notes only returns previews: use get_note to read a note's full content, and always do so before replacing one with edit_note. Use append_to_note or replace_in_note for partial changes.",
   },
 );
 
@@ -567,31 +689,33 @@ server.tool(
   },
   READ,
   async ({ scope = "project", group_name, tag, include_snoozed = false }) => {
-    await prepareScope(scope);
-    const state = readState(scope);
-    const now = Date.now();
-    let todos = state.todos.filter(
-      (t) =>
-        !t.done &&
-        (include_snoozed || !t.snoozedUntil || t.snoozedUntil <= now),
-    );
-    if (group_name) {
-      const group = findGroup(state, group_name);
-      if (!group) {
-        return textResponse(groupNotFound(state, group_name), true);
+    return viewState(scope, (state) => {
+      const now = Date.now();
+      let todos = state.todos.filter(
+        (t) =>
+          !t.done &&
+          (include_snoozed || !t.snoozedUntil || t.snoozedUntil <= now),
+      );
+      if (group_name) {
+        const group = findGroup(state, group_name);
+        if (!group) {
+          return textResponse(groupNotFound(state, group_name), true);
+        }
+        todos = todos.filter((t) => t.groupId === group.id);
       }
-      todos = todos.filter((t) => t.groupId === group.id);
-    }
-    if (tag) {
-      const normalizedTag = tag.replace(/^#/, "").toLowerCase();
-      todos = todos.filter((todo) => tagsForTodo(todo).includes(normalizedTag));
-    }
-    todos.sort((a, b) => a.sortOrder - b.sortOrder);
-    if (todos.length === 0) {
-      return textResponse(`No active TODOs in ${scope} scope.`);
-    }
-    return todosResponse(todos, state.groups, {
-      currentTaskId: state.currentTaskId,
+      if (tag) {
+        const normalizedTag = tag.replace(/^#/, "").toLowerCase();
+        todos = todos.filter((todo) =>
+          tagsForTodo(todo).includes(normalizedTag),
+        );
+      }
+      todos.sort((a, b) => a.sortOrder - b.sortOrder);
+      if (todos.length === 0) {
+        return textResponse(`No active TODOs in ${scope} scope.`);
+      }
+      return todosResponse(todos, state.groups, {
+        currentTaskId: state.currentTaskId,
+      });
     });
   },
 );
@@ -605,21 +729,21 @@ server.tool(
   },
   READ,
   async ({ scope = "project", group_name }) => {
-    await prepareScope(scope);
-    const state = readState(scope);
-    let todos = state.todos.filter((t) => t.done);
-    if (group_name) {
-      const group = findGroup(state, group_name);
-      if (!group) {
-        return textResponse(groupNotFound(state, group_name), true);
+    return viewState(scope, (state) => {
+      let todos = state.todos.filter((t) => t.done);
+      if (group_name) {
+        const group = findGroup(state, group_name);
+        if (!group) {
+          return textResponse(groupNotFound(state, group_name), true);
+        }
+        todos = todos.filter((t) => t.groupId === group.id);
       }
-      todos = todos.filter((t) => t.groupId === group.id);
-    }
-    todos.sort((a, b) => (b.completedAt || 0) - (a.completedAt || 0));
-    if (todos.length === 0) {
-      return textResponse(`No completed TODOs in ${scope} scope.`);
-    }
-    return todosResponse(todos, state.groups, { inlineGroup: true });
+      todos.sort((a, b) => (b.completedAt || 0) - (a.completedAt || 0));
+      if (todos.length === 0) {
+        return textResponse(`No completed TODOs in ${scope} scope.`);
+      }
+      return todosResponse(todos, state.groups, { inlineGroup: true });
+    });
   },
 );
 
@@ -1004,18 +1128,18 @@ server.tool(
   {},
   READ,
   async () => {
-    await prepareScope("project");
-    const state = readState("project");
-    const todo = state.currentTaskId
-      ? state.todos.find((t) => t.id === state.currentTaskId && !t.done)
-      : undefined;
-    if (!todo) {
-      return textResponse("No current task set.");
-    }
-    return todoResponse(
-      todo,
-      (text) => `Current task: "${text}" (id: ${todo.id})`,
-    );
+    return viewState("project", (state) => {
+      const todo = state.currentTaskId
+        ? state.todos.find((t) => t.id === state.currentTaskId && !t.done)
+        : undefined;
+      if (!todo) {
+        return textResponse("No current task set.");
+      }
+      return todoResponse(
+        todo,
+        (text) => `Current task: "${text}" (id: ${todo.id})${todoDates(todo)}`,
+      );
+    });
   },
 );
 
@@ -1027,21 +1151,21 @@ server.tool(
   { scope: scopeSchema },
   READ,
   async ({ scope = "project" }) => {
-    await prepareScope(scope);
-    const state = readState(scope);
-    const groups = state.groups.sort((a, b) => a.sortOrder - b.sortOrder);
-    if (groups.length === 0) {
-      return textResponse(
-        `No groups in ${scope} scope. All TODOs are ungrouped.`,
-      );
-    }
-    const lines = groups.map((g) => {
-      const count = state.todos.filter(
-        (t) => t.groupId === g.id && !t.done && !t.snoozedUntil,
-      ).length;
-      return `- ${g.name} (${count} active)`;
+    return viewState(scope, (state) => {
+      const groups = state.groups.sort((a, b) => a.sortOrder - b.sortOrder);
+      if (groups.length === 0) {
+        return textResponse(
+          `No groups in ${scope} scope. All TODOs are ungrouped.`,
+        );
+      }
+      const lines = groups.map((g) => {
+        const count = state.todos.filter(
+          (t) => t.groupId === g.id && !t.done && !t.snoozedUntil,
+        ).length;
+        return `- ${g.name} (${count} active)`;
+      });
+      return textResponse(lines.join("\n"));
     });
-    return textResponse(lines.join("\n"));
   },
 );
 
@@ -1147,21 +1271,21 @@ server.tool(
   { scope: scopeSchema },
   READ,
   async ({ scope = "project" }) => {
-    await prepareScope(scope);
-    const state = readState(scope);
-    const notes = state.notes.sort((a, b) => a.sortOrder - b.sortOrder);
-    if (notes.length === 0) {
-      return textResponse(`No notes in ${scope} scope.`);
-    }
-    const lines = notes.map((n) => {
-      const attachments = [];
-      const safeContent = extractMarkdownImages(n.content, attachments);
-      const attachmentList = attachments.length
-        ? ` [attachments: ${attachments.map(({ id }) => id).join(", ")}]`
-        : "";
-      return `  - ${preview(safeContent, 80)}${attachmentList} (id: ${n.id})`;
+    return viewState(scope, (state) => {
+      const notes = state.notes.sort((a, b) => a.sortOrder - b.sortOrder);
+      if (notes.length === 0) {
+        return textResponse(`No notes in ${scope} scope.`);
+      }
+      const lines = notes.map((n) => {
+        const attachments = [];
+        const safeContent = extractMarkdownImages(n.content, attachments);
+        const attachmentList = attachments.length
+          ? ` [attachments: ${attachments.map(({ id }) => id).join(", ")}]`
+          : "";
+        return `  - ${preview(safeContent, 80)}${attachmentList} (id: ${n.id})${noteDates(n)}`;
+      });
+      return textResponse(lines.join("\n"));
     });
-    return textResponse(lines.join("\n"));
   },
 );
 
@@ -1174,23 +1298,25 @@ server.tool(
   },
   READ,
   async ({ scope = "project", items }) => {
-    await prepareScope(scope);
-    const state = readState(scope);
-    const attachments = [];
-    const results = [];
-    for (const item of items) {
-      const { item: note, error } = findNote(state.notes, item);
-      if (error) {
-        results.push(error);
-        continue;
+    return viewState(scope, (state) => {
+      const attachments = [];
+      const results = [];
+      for (const item of items) {
+        const { item: note, error } = findNote(state.notes, item);
+        if (error) {
+          results.push(error);
+          continue;
+        }
+        const safeContent = extractMarkdownImages(note.content, attachments, {
+          sourceType: "note",
+          sourceId: note.id,
+        });
+        results.push(
+          `Note (id: ${note.id})${noteDates(note)}:\n${safeContent}`,
+        );
       }
-      const safeContent = extractMarkdownImages(note.content, attachments, {
-        sourceType: "note",
-        sourceId: note.id,
-      });
-      results.push(`Note (id: ${note.id}):\n${safeContent}`);
-    }
-    return itemsResponse(results, attachments, "\n\n");
+      return itemsResponse(results, attachments, "\n\n");
+    });
   },
 );
 
@@ -1224,7 +1350,7 @@ server.tool(
 
 server.tool(
   "edit_note",
-  "Update or edit one or more of the user's notes stored in My Dev Notes. Replaces the entire note, so read it with get_note first. Match by id (preferred) or content.",
+  "Update or edit one or more of the user's notes stored in My Dev Notes. Replaces the entire note, so read it with get_note first; for small changes prefer append_to_note or replace_in_note. Match by id (preferred) or content.",
   {
     scope: scopeSchema,
     items: z
@@ -1264,6 +1390,82 @@ server.tool(
   },
 );
 
+/** Change one note's content; `edit` returns `{ text }` or `{ error }`. */
+function updateNote(scope, ref, edit) {
+  return updateState(scope, (state) => {
+    const { item: note, error } = findNote(state.notes, ref);
+    if (error) {
+      return textResponse(error, true);
+    }
+    const edited = edit(note.content);
+    if (edited.error) {
+      return textResponse(
+        `FAIL: Note ${note.id} not edited: ${edited.error}`,
+        true,
+      );
+    }
+    // Images are numbered by position, so removing one renumbers the rest.
+    const renumbered = !imageData(edited.text).startsWith(
+      imageData(note.content),
+    );
+    note.content = edited.text;
+    note.updatedAt = Date.now();
+    const warning = renumbered
+      ? ". Its images changed; read it again before using attachment references"
+      : "";
+    return textResponse(
+      `Edited note ${note.id}: "${preview(note.content)}"${warning}`,
+    );
+  });
+}
+
+server.tool(
+  "append_to_note",
+  "Add text to the end of one of the user's notes stored in My Dev Notes, leaving the rest untouched. Match by id (preferred) or content.",
+  {
+    scope: scopeSchema,
+    ...noteRef.shape,
+    text: z
+      .string()
+      .describe(
+        "Markdown to append. It starts on a new line; begin with a newline for a separate paragraph.",
+      ),
+  },
+  WRITE,
+  async ({ scope = "project", text, ...ref }) =>
+    updateNote(scope, ref, (content) => {
+      if (!text.trim()) {
+        return { error: "text is blank" };
+      }
+      const added = restoreImages(text, content);
+      if (added.error) return added;
+      const separator = !content || content.endsWith("\n") ? "" : "\n";
+      return { text: content + separator + added.text };
+    }),
+);
+
+server.tool(
+  "replace_in_note",
+  "Replace one passage in one of the user's notes stored in My Dev Notes, leaving the rest untouched. Fails unless the passage appears exactly once. Match the note by id (preferred) or content.",
+  {
+    scope: scopeSchema,
+    ...noteRef.shape,
+    old_text: z
+      .string()
+      .describe(
+        "The passage to replace, exactly as get_note returns it (case-sensitive). Must appear only once in the note.",
+      ),
+    new_text: z
+      .string()
+      .describe("The replacement. An empty string removes the passage."),
+  },
+  DESTRUCTIVE,
+  async ({ scope = "project", old_text, new_text, ...ref }) =>
+    updateNote(scope, ref, (content) =>
+      replacePassage(content, old_text, new_text),
+    ),
+);
+
 server.tool(
   "delete_note",
   "Permanently delete one or more of the user's notes stored in My Dev Notes. Match by id (preferred) or content.",
@@ -1286,6 +1488,117 @@ server.tool(
       }
       return itemsResponse(results);
     });
+  },
+);
+
+// ---- Search ----
+
+/** Text to search: what the user sees, with images reduced to their alt text. */
+function searchableText(markdown) {
+  return extractMarkdownImages(markdown, [])
+    .replace(ATTACHMENT_MARKDOWN_RE, "![$1]")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** The part of `text` around `index`. */
+function excerpt(text, index) {
+  const start = Math.max(0, index - 60);
+  const end = start + 160;
+  return `${start > 0 ? "..." : ""}${text.slice(start, end)}${end < text.length ? "..." : ""}`;
+}
+
+server.tool(
+  "search",
+  "Search the user's My Dev Notes notes and TODOs/tasks, including snoozed and completed ones. Returns matching excerpts with ids; use get_note to read a full note.",
+  {
+    query: z
+      .string()
+      .describe(
+        "Words to find (case-insensitive). Items must contain every word, in any order; exact phrases rank first.",
+      ),
+    scope: z
+      .enum(["all", "project", "global"])
+      .optional()
+      .describe(
+        "Search the current project, global data, or all (both). Defaults to all.",
+      ),
+    type: z
+      .enum(["note", "todo"])
+      .optional()
+      .describe("Limit results to notes or TODOs. Defaults to both."),
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .max(100)
+      .optional()
+      .describe("Maximum results. Defaults to 20."),
+  },
+  READ,
+  async ({ query, scope = "all", type, limit = 20 }) => {
+    const phrase = query.trim().replace(/\s+/g, " ").toLowerCase();
+    if (!phrase) {
+      return textResponse("Search query is blank.", true);
+    }
+    await prepareScope(scope);
+    const words = phrase.split(" ");
+    const matches = [];
+    const addMatch = (markdown, changedAt, format) => {
+      const text = searchableText(markdown);
+      const lower = text.toLowerCase();
+      if (!words.every((word) => lower.includes(word))) return;
+      const phraseIndex = lower.indexOf(phrase);
+      matches.push({
+        isPhrase: phraseIndex !== -1,
+        changedAt: changedAt || 0,
+        line: format(
+          excerpt(
+            text,
+            phraseIndex !== -1 ? phraseIndex : lower.indexOf(words[0]),
+          ),
+        ),
+      });
+    };
+    for (const itemScope of scope === "all" ? ["project", "global"] : [scope]) {
+      const state = readState(itemScope);
+      for (const note of type === "todo" ? [] : state.notes) {
+        addMatch(
+          note.content,
+          note.updatedAt,
+          (text) =>
+            `  - [${itemScope} note] ${text} (id: ${note.id})${noteDates(note)}`,
+        );
+      }
+      for (const todo of type === "note" ? [] : state.todos) {
+        const status = todo.done
+          ? "completed "
+          : todo.snoozedUntil
+            ? "snoozed "
+            : "";
+        addMatch(
+          todo.text,
+          todo.completedAt || todo.createdAt,
+          (text) =>
+            `  - [${itemScope} ${status}TODO] ${text} (id: ${todo.id})${todoDates(todo)}`,
+        );
+      }
+    }
+    matches.sort(
+      (a, b) => b.isPhrase - a.isPhrase || b.changedAt - a.changedAt,
+    );
+    if (matches.length === 0) {
+      return labelled(scope, textResponse(`No matches for "${query}".`));
+    }
+    const shown = matches.slice(0, limit);
+    const summary =
+      shown.length < matches.length
+        ? `Showing ${shown.length} of ${matches.length} matches. Use more specific words or a higher limit to see the rest.`
+        : `${matches.length} ${matches.length === 1 ? "match" : "matches"}.`;
+    return labelled(
+      scope,
+      textResponse([summary, ...shown.map(({ line }) => line)].join("\n")),
+    );
   },
 );
 

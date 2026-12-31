@@ -106,19 +106,31 @@ You can control auto-registration via the `mydevnotes.mcpAutoRegister` setting (
 
 ### Note Tools
 
-| Tool          | Description                                |
-| ------------- | ------------------------------------------ |
-| `list_notes`  | List all notes with preview                |
-| `get_note`    | Get the full content of one or more notes  |
-| `add_note`    | Add a note (supports markdown)             |
-| `edit_note`   | Edit note content (replaces the full note) |
-| `delete_note` | Delete a note                              |
+| Tool              | Description                                     |
+| ----------------- | ----------------------------------------------- |
+| `list_notes`      | List all notes with preview                     |
+| `get_note`        | Get the full content of one or more notes       |
+| `add_note`        | Add a note (supports markdown)                  |
+| `append_to_note`  | Add text to the end of a note                   |
+| `replace_in_note` | Replace one passage that appears once in a note |
+| `edit_note`       | Edit note content (replaces the full note)      |
+| `delete_note`     | Delete a note                                   |
+
+### Search
+
+| Tool     | Description                                                                |
+| -------- | -------------------------------------------------------------------------- |
+| `search` | Find notes and TODOs, including snoozed and completed ones, by their words |
+
+`search` covers the current project and global scope by default; use `scope` (`all`, `project`, `global`), `type` (`note`, `todo`), and `limit` (default 20) to narrow it. Items must contain every word. Exact phrases come first, then the most recently changed.
 
 Most MCP tools accept an optional `scope` parameter: `"project"` (default, keyed by the resolved workspace path) or `"global"` (shared everywhere). `set_current_task` and `get_current_task` are project-only.
 
 Items can be matched by id (preferred) or by text. A text match must identify one item: an exact match wins, and if several items still match, nothing is changed and the candidates are listed with their ids.
 
-When a call covers several items, each one is reported separately. The result is marked as an error only if every item failed; otherwise it starts with a count of the failures.
+When a call covers several items, each one is reported separately. The result is marked as an error only if every item failed; otherwise it includes a count of the failures.
+
+Results that use stored data start with the project name and path, or `Global scope`. TODOs and notes include their created, completed, or updated dates in local time.
 
 Every tool has MCP annotations. Listing and reading tools are read-only, and tools that delete or overwrite content are marked destructive, so clients can decide when to ask for approval.
 

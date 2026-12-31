@@ -385,7 +385,7 @@ test("literal backslash-n survives adding, reading and editing notes", async (t)
   const env = setup(t, state({ notes: [note("n", content)] }));
   const { call } = await connect(t, env);
   const read = (await call("get_note", { items: [{ id: "n" }] })).text;
-  const body = read.slice(read.indexOf("\n") + 1);
+  const body = read.slice(read.indexOf("]:\n") + 3);
   await call("edit_note", { items: [{ id: "n", new_content: body }] });
   await call("add_note", { content });
   assert.deepEqual(
@@ -486,7 +486,7 @@ test("total failures are errors and partial failures are summarized", async (t) 
     items: [missing, { id: "a" }],
   });
   assert.equal(partial.isError, false);
-  assert.match(partial.text, /^1 of 2 items failed\./);
+  assert.match(partial.text, /^Project: .*\n1 of 2 items failed\./);
   assert.equal(env.saved().todos[0].done, true);
 });
 
@@ -498,7 +498,7 @@ test("every tool is annotated as read-only, additive or destructive", async (t) 
       .filter(({ annotations }) => predicate(annotations))
       .map(({ name }) => name)
       .sort();
-  assert.equal(tools.length, 21);
+  assert.equal(tools.length, 24);
   assert.deepEqual(
     names((hints) => hints.readOnlyHint),
     [
@@ -508,11 +508,19 @@ test("every tool is annotated as read-only, additive or destructive", async (t) 
       "list_groups",
       "list_notes",
       "list_todos",
+      "search",
     ],
   );
   assert.deepEqual(
     names((hints) => hints.destructiveHint),
-    ["delete_group", "delete_note", "delete_todo", "edit_note", "edit_todo"],
+    [
+      "delete_group",
+      "delete_note",
+      "delete_todo",
+      "edit_note",
+      "edit_todo",
+      "replace_in_note",
+    ],
   );
   assert.deepEqual(
     names((hints) => !hints.readOnlyHint && hints.destructiveHint !== false),
@@ -585,6 +593,191 @@ test("broken image references are rejected or flagged", async (t) => {
     content: "![shot](attachment:img-1)",
   });
   assert.match(added.text, /WARNING: img-1 will not display/);
+});
+
+test("append_to_note adds to the end and keeps the rest", async (t) => {
+  const env = setup(t, state({ notes: [note("n", `Intro ${IMAGE}`)] }));
+  const { call } = await connect(t, env);
+  const result = await call("append_to_note", {
+    id: "n",
+    text: "C:\\new again ![shot](attachment:img-1)\n",
+  });
+  assert.equal(result.isError, false);
+  await call("append_to_note", { content_match: "intro", text: "last" });
+  const [saved] = env.saved().notes;
+  assert.equal(saved.content, `Intro ${IMAGE}\nC:\\new again ${IMAGE}\nlast`);
+  assert.ok(saved.updatedAt > 1);
+
+  const before = env.raw();
+  for (const args of [
+    { id: "n", text: " \n" },
+    { id: "n", text: "![x](attachment:img-9)" },
+    { id: "missing", text: "x" },
+    { text: "x" },
+  ]) {
+    assert.equal((await call("append_to_note", args)).isError, true);
+  }
+  assert.equal(env.raw(), before);
+});
+
+test("replace_in_note changes one unique passage", async (t) => {
+  const second = IMAGE.replace("shot", "second");
+  const content = `# Plan\ncost: $5\nsame\nsame\n${IMAGE} middle ${second} end`;
+  const env = setup(t, state({ notes: [note("n", content)] }));
+  const { call } = await connect(t, env);
+  const replace = (old_text, new_text) =>
+    call("replace_in_note", { id: "n", old_text, new_text });
+
+  const before = env.raw();
+  for (const [oldText, newText, message] of [
+    ["same", "x", /more than once/],
+    ["# plan", "x", /not found/],
+    // Base64 data is stored text, but not text an agent can see.
+    [PNG.slice(0, 12), "x", /not found/],
+    ["attachment:img-1", "x", /cuts through an image/],
+    ["middle", "![x](attachment:img-9)", /no embedded image img-9/],
+    ["", "x", /old_text is empty/],
+  ]) {
+    const result = await replace(oldText, newText);
+    assert.equal(result.isError, true, oldText);
+    assert.match(result.text, message);
+  }
+  assert.equal(env.raw(), before);
+
+  // Text before, between and after images maps to the right stored position,
+  // and replacement patterns such as $& are literal.
+  await replace("cost: $5\nsame\nsame", "cost: $& $1");
+  await replace(" middle ", " between ");
+  const kept = await replace(" end", "");
+  assert.doesNotMatch(kept.text, /images changed/);
+  assert.equal(
+    env.saved().notes[0].content,
+    `# Plan\ncost: $& $1\n${IMAGE} between ${second}`,
+  );
+
+  const removed = await replace("![shot](attachment:img-1) between ", "");
+  assert.match(removed.text, /images changed/);
+  assert.equal(env.saved().notes[0].content, `# Plan\ncost: $& $1\n${second}`);
+});
+
+test("replace_in_note will not leave a blank note", async (t) => {
+  const env = setup(t, state({ notes: [note("n", "all of it")] }));
+  const { call } = await connect(t, env);
+  const result = await call("replace_in_note", {
+    id: "n",
+    old_text: "all of it",
+    new_text: "",
+  });
+  assert.equal(result.isError, true);
+  assert.equal(env.saved().notes[0].content, "all of it");
+});
+
+test("search covers notes and TODOs in both scopes", async (t) => {
+  const env = setup(
+    t,
+    state({
+      todos: [
+        todo("active", "Rotate the deploy key", { createdAt: 30 }),
+        todo("done", "deploy   KEY audit", { done: true, completedAt: 50 }),
+        todo("snoozed", "key for deploy", { snoozedUntil: 4e12 }),
+        todo("other", "deploy only"),
+      ],
+      notes: [
+        note("n", `${"filler ".repeat(40)}the deploy key lives here ${IMAGE}`),
+      ],
+    }),
+  );
+  updateDataFile(env.file, (data) => {
+    data["::global::"] = state({ notes: [note("g", "Global deploy key")] });
+    data["/another/project"] = state({ notes: [note("x", "deploy key")] });
+  });
+  const before = env.raw();
+  const { call } = await connect(t, env);
+  const ids = (text) =>
+    [...text.matchAll(/\(id: ([\w-]+)\)/g)].map(([, id]) => id);
+
+  const all = await call("search", { query: " Deploy key " });
+  // Phrases first, newest first; then items with the words in another order.
+  assert.deepEqual(ids(all.text), ["done", "active", "n", "g", "snoozed"]);
+  assert.match(
+    all.text,
+    /^Project: workspace \(.*\) and global scope\n5 match/,
+  );
+  assert.match(all.text, /\[project completed TODO\] deploy KEY audit/);
+  assert.match(all.text, /\[project snoozed TODO\]/);
+  assert.match(all.text, /\[project note\] \.\.\..*the deploy key lives here/);
+  assert.match(all.text, /\[global note\]/);
+
+  const search = async (args) =>
+    ids((await call("search", { query: "deploy key", ...args })).text);
+  assert.deepEqual(await search({ scope: "global" }), ["g"]);
+  assert.deepEqual(await search({ type: "note" }), ["n", "g"]);
+  assert.deepEqual(await search({ scope: "project", type: "todo" }), [
+    "done",
+    "active",
+    "snoozed",
+  ]);
+  const limited = await call("search", { query: "deploy key", limit: 2 });
+  assert.match(limited.text, /Showing 2 of 5 matches/);
+  assert.equal(ids(limited.text).length, 2);
+
+  // Alt text is searchable; image data and reference syntax are not.
+  assert.deepEqual(await search({ query: "shot" }), ["n"]);
+  for (const query of [PNG.slice(0, 12), "attachment"]) {
+    const none = await call("search", { query });
+    assert.match(none.text, /No matches/);
+    assert.equal(none.isError, false);
+  }
+  assert.equal((await call("search", { query: " " })).isError, true);
+  assert.equal(env.raw(), before);
+});
+
+test("results name the project and show local dates", async (t) => {
+  // 11pm UTC on 1 March is already 2 March in Brisbane.
+  const created = Date.parse("2026-03-01T23:00:00Z");
+  const later = Date.parse("2026-04-05T00:00:00Z");
+  const env = setup(
+    t,
+    state({
+      todos: [
+        todo("a", "open", { createdAt: created }),
+        todo("b", "closed", {
+          createdAt: created,
+          done: true,
+          completedAt: later,
+        }),
+        todo("c", "undated", { createdAt: undefined }),
+      ],
+      notes: [{ ...note("n", "text"), createdAt: created, updatedAt: later }],
+    }),
+  );
+  const { call } = await connect(t, env, { timeZone: "Australia/Brisbane" });
+  await call("set_current_task", { id: "a" });
+  const header = `Project: workspace (${env.workspace})\n`;
+  const noteDates = "(id: n) [created 2026-03-02, updated 2026-04-05]";
+  for (const [name, args, expected] of [
+    ["list_todos", {}, "(id: a) [created 2026-03-02]"],
+    [
+      "list_completed_todos",
+      {},
+      "(id: b) [created 2026-03-02, completed 2026-04-05]",
+    ],
+    ["get_current_task", {}, "(id: a) [created 2026-03-02]"],
+    ["list_notes", {}, noteDates],
+    ["get_note", { items: [{ id: "n" }] }, noteDates],
+    ["list_groups", {}, "No groups"],
+    ["add_todo", { items: [{ text: "new" }] }, "Added"],
+    ["delete_note", { items: [{ id: "missing" }] }, "FAIL"],
+  ]) {
+    const { text } = await call(name, args);
+    assert.ok(text.startsWith(header), `${name}: ${text}`);
+    assert.ok(text.includes(expected), `${name}: ${text}`);
+  }
+  assert.match((await call("list_todos")).text, /undated \(id: c\)$/m);
+  assert.match(
+    (await call("list_notes", { scope: "global" })).text,
+    /^Global scope\n/,
+  );
 });
 
 test("snoozing to a plain date wakes at local midnight", async (t) => {
