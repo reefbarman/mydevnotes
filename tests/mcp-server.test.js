@@ -231,6 +231,35 @@ test("MCP read tools return images and edits preserve attachment placeholders", 
     alt: "other",
   });
 
+  const fullNoteResult = await client.callTool({
+    name: "get_note",
+    arguments: {
+      items: [{ id: note.id }, { content_match: "second REFERENCE" }],
+    },
+  });
+  assert.equal(
+    fullNoteResult.content[0].text,
+    `Note (id: note-1):\n${"Long reference text ".repeat(8)}![reference](attachment:img-1) ![demo](attachment:img-2)\n\nNote (id: note-2):\nSecond reference ![other](attachment:img-1)`,
+  );
+  assert.deepEqual(resultImages(fullNoteResult), noteImages);
+
+  const partialNoteResult = await client.callTool({
+    name: "get_note",
+    arguments: { items: [{ id: "missing" }, { id: secondNote.id }] },
+  });
+  assert.ok(!partialNoteResult.isError);
+  assert.match(
+    resultText(partialNoteResult),
+    /FAIL: No note matching "missing"/,
+  );
+  assert.match(resultText(partialNoteResult), /Second reference/);
+
+  const missingNoteResult = await client.callTool({
+    name: "get_note",
+    arguments: { items: [{ id: "missing" }] },
+  });
+  assert.equal(missingNoteResult.isError, true);
+
   const editTodoResult = await client.callTool({
     name: "edit_todo",
     arguments: {

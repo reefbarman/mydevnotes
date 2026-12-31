@@ -429,7 +429,7 @@ const server = new McpServer(
   },
   {
     instructions:
-      "My Dev Notes is the user's persistent TODO/task-list and notes store, with project-scoped and global data. When the user refers to 'my TODOs', 'my task list', 'my dev notes', 'my notes', or asks to list, add, update, complete, snooze, move, or delete them, use this server's tools unless the context clearly identifies source-code TODO comments or another task tracker. Project scope is the default and uses the current workspace; global scope is visible across workspaces. List items first when an exact id is not already known, then prefer ids for updates.",
+      "My Dev Notes is the user's persistent TODO/task-list and notes store, with project-scoped and global data. When the user refers to 'my TODOs', 'my task list', 'my dev notes', 'my notes', or asks to list, add, update, complete, snooze, move, or delete them, use this server's tools unless the context clearly identifies source-code TODO comments or another task tracker. Project scope is the default and uses the current workspace; global scope is visible across workspaces. List items first when an exact id is not already known, then prefer ids for updates. list_notes only returns previews: use get_note to read a note's full content, and always do so before editing one.",
   },
 );
 
@@ -1025,7 +1025,7 @@ const noteRef = z.object({
 
 server.tool(
   "list_notes",
-  "List the user's notes/scratch notes stored in My Dev Notes, with a preview of each note.",
+  "List the user's notes/scratch notes stored in My Dev Notes, with a short preview of each note. Use get_note to read full content.",
   { scope: scopeSchema },
   async ({ scope = "project" }) => {
     await prepareScope(scope);
@@ -1059,6 +1059,38 @@ server.tool(
 );
 
 server.tool(
+  "get_note",
+  "Get the full, untruncated content of one or more of the user's notes stored in My Dev Notes. Match by id (preferred) or content.",
+  {
+    scope: scopeSchema,
+    items: z.array(noteRef).min(1).describe("Notes to read"),
+  },
+  async ({ scope = "project", items }) => {
+    await prepareScope(scope);
+    const state = readState(scope);
+    const attachments = [];
+    const results = [];
+    let found = 0;
+    for (const item of items) {
+      const note = findNote(state.notes, item);
+      if (!note) {
+        results.push(
+          `FAIL: No note matching "${item.id || item.content_match}" in ${scope} scope`,
+        );
+        continue;
+      }
+      found += 1;
+      const safeContent = extractMarkdownImages(note.content, attachments, {
+        sourceType: "note",
+        sourceId: note.id,
+      });
+      results.push(`Note (id: ${note.id}):\n${safeContent}`);
+    }
+    return contentResponse(results.join("\n\n"), attachments, found === 0);
+  },
+);
+
+server.tool(
   "add_note",
   "Add a note or temporary scratch note to the user's My Dev Notes store. Supports markdown.",
   {
@@ -1088,13 +1120,17 @@ server.tool(
 
 server.tool(
   "edit_note",
-  "Update or edit one or more of the user's notes stored in My Dev Notes. Match by id (preferred) or content.",
+  "Update or edit one or more of the user's notes stored in My Dev Notes. Replaces the entire note, so read it with get_note first. Match by id (preferred) or content.",
   {
     scope: scopeSchema,
     items: z
       .array(
         noteRef.extend({
-          new_content: z.string().describe("The new content for the note"),
+          new_content: z
+            .string()
+            .describe(
+              "The complete new content for the note. Keep attachment:img-N references to preserve embedded images.",
+            ),
         }),
       )
       .min(1)

@@ -106,16 +106,17 @@ You can control auto-registration via the `mydevnotes.mcpAutoRegister` setting (
 
 ### Note Tools
 
-| Tool          | Description                    |
-| ------------- | ------------------------------ |
-| `list_notes`  | List all notes with preview    |
-| `add_note`    | Add a note (supports markdown) |
-| `edit_note`   | Edit note content              |
-| `delete_note` | Delete a note                  |
+| Tool          | Description                                |
+| ------------- | ------------------------------------------ |
+| `list_notes`  | List all notes with preview                |
+| `get_note`    | Get the full content of one or more notes  |
+| `add_note`    | Add a note (supports markdown)             |
+| `edit_note`   | Edit note content (replaces the full note) |
+| `delete_note` | Delete a note                              |
 
 Most MCP tools accept an optional `scope` parameter: `"project"` (default, keyed by the resolved workspace path) or `"global"` (shared everywhere). `set_current_task` and `get_current_task` are project-only.
 
-Embedded images are returned as MCP image content by `list_todos`, `list_completed_todos`, `get_current_task`, and `list_notes`. Their inline data URLs are replaced with compact `attachment:img-N` Markdown references in the text response.
+Embedded images are returned as MCP image content by `list_todos`, `list_completed_todos`, `get_current_task`, `list_notes`, and `get_note`. Their inline data URLs are replaced with compact `attachment:img-N` Markdown references in the text response.
 
 ## Configuration
 
