@@ -61,7 +61,7 @@ The extension can auto-register its MCP server with Claude Code. On first activa
 
 To register manually, add the above to your `~/.claude.json` (updating the path to point to the installed extension's `out/mcp-server.js`).
 
-For project-scoped data, the MCP server uses an explicit `--workspace` argument or `MYDEVNOTES_WORKSPACE` environment variable when provided, then a workspace root advertised by the MCP client, and finally `process.cwd()` for clients that do not support roots. With multiple roots, the root containing `process.cwd()` is used; otherwise configure an explicit workspace. The resolved workspace is cached for the MCP connection, so reconnect after changing roots.
+For project-scoped data, the MCP server uses an explicit `--workspace` argument or `MYDEVNOTES_WORKSPACE` environment variable when provided, then a workspace root advertised by the MCP client, and finally `process.cwd()` for clients that do not support roots. With multiple roots, the root containing `process.cwd()` is used; otherwise configure an explicit workspace. The resolved workspace is cached for the MCP connection, so reconnect after changing roots. If a client that supports roots does not answer within 5 seconds, project-scoped calls fail without touching any data and the next call asks again; configure an explicit workspace if that keeps happening.
 
 Place `--workspace` after the server script in a manual configuration:
 
@@ -95,7 +95,7 @@ You can control auto-registration via the `mydevnotes.mcpAutoRegister` setting (
 | `delete_todo`          | Permanently delete TODOs                                            |
 | `edit_todo`            | Edit TODO text                                                      |
 | `move_todo`            | Move TODOs between groups                                           |
-| `snooze_todo`          | Snooze TODOs until an epoch-ms or parseable date string             |
+| `snooze_todo`          | Snooze TODOs until an epoch-ms or date string (local time)          |
 | `unsnooze_todo`        | Wake snoozed TODOs now                                              |
 | `set_current_task`     | Pin or clear the current project task                               |
 | `get_current_task`     | Show the current project task                                       |
@@ -116,7 +116,13 @@ You can control auto-registration via the `mydevnotes.mcpAutoRegister` setting (
 
 Most MCP tools accept an optional `scope` parameter: `"project"` (default, keyed by the resolved workspace path) or `"global"` (shared everywhere). `set_current_task` and `get_current_task` are project-only.
 
-Embedded images are returned as MCP image content by `list_todos`, `list_completed_todos`, `get_current_task`, `list_notes`, and `get_note`. Their inline data URLs are replaced with compact `attachment:img-N` Markdown references in the text response.
+Items can be matched by id (preferred) or by text. A text match must identify one item: an exact match wins, and if several items still match, nothing is changed and the candidates are listed with their ids.
+
+When a call covers several items, each one is reported separately. The result is marked as an error only if every item failed; otherwise it starts with a count of the failures.
+
+Every tool has MCP annotations. Listing and reading tools are read-only, and tools that delete or overwrite content are marked destructive, so clients can decide when to ask for approval.
+
+Embedded images are returned as MCP image content by `list_todos`, `list_completed_todos`, `get_current_task`, and `get_note`. Their inline data URLs are replaced with compact `attachment:img-N` Markdown references in the text response. `list_notes` only names a note's attachments. Keep the references when editing to preserve the images; an edit that references an image the item does not have is rejected.
 
 ## Configuration
 
@@ -127,5 +133,9 @@ Embedded images are returned as MCP image content by `list_todos`, `list_complet
 ## Data Storage
 
 State is stored in `~/.mydevnotes/data.json`, keyed by workspace path. Global items use the reserved key `::global::`. This keeps your project directories clean — no per-project config files or `.gitignore` entries needed.
+
+The sidebar and MCP server lock the file (`data.json.lock`) and re-read it before every change, so they do not overwrite each other. The version before the latest change is kept as `data.json.bak`.
+
+If `data.json` is damaged, both refuse to change it and report the problem. To recover, repair the file or copy `data.json.bak` over it.
 
 Current schema version is 3. Older extension/MCP versions can read the file shape but will not understand snoozed TODO behavior or current-task clearing rules.

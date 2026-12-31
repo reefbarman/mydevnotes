@@ -12,6 +12,8 @@ import {
   WebviewState,
 } from "./types";
 
+import { getScopeState, readDataFile, updateDataFile } from "./dataFile";
+
 const STORAGE_KEY = "mydevnotes.state";
 const OLD_STORAGE_KEY = "mytodos.state";
 const GLOBAL_STORAGE_KEY = "mydevnotes.globalState";
@@ -35,6 +37,11 @@ function nextTodoSortOrder(todos: TodoItem[], groupId: string): number {
   );
 }
 
+/** Fall back to ungrouped if another process has since deleted the group. */
+function existingGroupId(state: AppState, groupId: string): string {
+  return state.groups.some((group) => group.id === groupId) ? groupId : "";
+}
+
 function emptyState(): AppState {
   return {
     todos: [],
@@ -51,11 +58,11 @@ function isAppState(value: unknown): value is AppState {
 
 export class StorageService {
   private workspacePath: string | undefined;
-  private writingFile = false; // guard against watcher loops
 
   constructor(
     private readonly workspaceState: vscode.Memento,
     private readonly globalState: vscode.Memento,
+    private readonly onError: (error: Error) => void = () => {},
   ) {
     // Migrate from old memento key if needed
     const existing = this.workspaceState.get<AppState>(STORAGE_KEY);
@@ -70,12 +77,10 @@ export class StorageService {
   /** Set the workspace path — used as key in the global data file */
   setWorkspacePath(workspacePath: string): void {
     this.workspacePath = workspacePath;
-    this.ensureGlobalDirectory();
-    this.loadProjectScopeFromFile();
-    this.loadGlobalScopeFromFile();
-    // Sync current project state to file on startup. Global scope is file-authoritative and
-    // is never written on activation, preventing stale windows from clobbering global notes.
-    this.writeToFile(this.getState("project"), "project");
+    this.loadFromFile();
+    // Add this project to the file if it is missing. Existing entries, and the
+    // global scope, are file-authoritative and never replaced on activation.
+    this.mutate("project", () => {});
   }
 
   /** The path to the global data file (for file watcher setup) */
@@ -83,45 +88,21 @@ export class StorageService {
     return GLOBAL_FILE;
   }
 
-  /** Returns true if the service is currently writing (to ignore watcher events) */
-  get isWriting(): boolean {
-    return this.writingFile;
-  }
-
-  /** Load state from the global JSON file (called when MCP server modifies it) */
+  /**
+   * Refresh cached state from the data file (called when another process
+   * changes it). Returns true if anything actually changed.
+   */
   loadFromFile(): boolean {
     if (!this.workspacePath) {
       return false;
     }
     try {
-      if (!fs.existsSync(GLOBAL_FILE)) {
-        return false;
-      }
-      const data = fs.readFileSync(GLOBAL_FILE, "utf-8");
-      const globalData = JSON.parse(data) as Record<string, AppState>;
-      let loaded = false;
-
-      const projectState = globalData[this.workspacePath];
-      if (isAppState(projectState)) {
-        this.workspaceState.update(
-          STORAGE_KEY,
-          this.migrateState(projectState),
-        );
-        loaded = true;
-      }
-
-      const globalScopeState = globalData[GLOBAL_SCOPE_KEY];
-      if (isAppState(globalScopeState)) {
-        this.globalState.update(
-          GLOBAL_STORAGE_KEY,
-          this.migrateState(globalScopeState, "global"),
-        );
-        loaded = true;
-      }
-
-      return loaded;
-    } catch {
-      // Ignore parse errors from partial writes
+      const data = readDataFile(GLOBAL_FILE);
+      const projectChanged = this.refreshCache(data, "project");
+      const globalChanged = this.refreshCache(data, "global");
+      return projectChanged || globalChanged;
+    } catch (error) {
+      this.reportError(error);
       return false;
     }
   }
@@ -135,10 +116,24 @@ export class StorageService {
       const data = fs.readFileSync(oldFilePath, "utf-8");
       const state = JSON.parse(data) as AppState;
       if (isAppState(state)) {
-        const migrated = this.migrateState(state);
-        this.workspaceState.update(STORAGE_KEY, migrated);
-        this.writeToFile(migrated, "project");
-        // Delete the old file
+        const imported = this.mutate("project", (current) => {
+          // Merge, as newer items may already be stored for this project.
+          const addMissing = <T extends { id: string }>(
+            items: T[],
+            imported: T[] = [],
+          ) => {
+            const ids = new Set(items.map((item) => item.id));
+            items.push(...imported.filter((item) => !ids.has(item.id)));
+          };
+          addMissing(current.todos, state.todos);
+          addMissing(current.groups, state.groups);
+          addMissing(current.notes, state.notes);
+          current.currentTaskId ??= state.currentTaskId;
+        });
+        if (!imported) {
+          return false;
+        }
+        // Delete the old file only once its contents are safely stored
         fs.unlinkSync(oldFilePath);
         return true;
       }
@@ -148,50 +143,29 @@ export class StorageService {
     return false;
   }
 
-  private ensureGlobalDirectory(): void {
-    if (!fs.existsSync(GLOBAL_DIR)) {
-      fs.mkdirSync(GLOBAL_DIR, { recursive: true });
+  private refreshCache(data: Record<string, AppState>, scope: Scope): boolean {
+    const key = this.fileKeyForScope(scope);
+    const state = key ? getScopeState(data, key) : undefined;
+    if (!state) {
+      return false;
+    }
+    const migrated = this.migrateState(state, scope);
+    const changed =
+      JSON.stringify(migrated) !== JSON.stringify(this.getState(scope));
+    this.updateCache(scope, migrated);
+    return changed;
+  }
+
+  private updateCache(scope: Scope, state: AppState): void {
+    if (scope === "global") {
+      this.globalState.update(GLOBAL_STORAGE_KEY, state);
+    } else {
+      this.workspaceState.update(STORAGE_KEY, state);
     }
   }
 
-  private loadProjectScopeFromFile(): void {
-    if (!this.workspacePath) {
-      return;
-    }
-    try {
-      if (!fs.existsSync(GLOBAL_FILE)) {
-        return;
-      }
-      const globalData = JSON.parse(
-        fs.readFileSync(GLOBAL_FILE, "utf-8"),
-      ) as Record<string, AppState>;
-      const state = globalData[this.workspacePath];
-      if (isAppState(state)) {
-        this.workspaceState.update(STORAGE_KEY, this.migrateState(state));
-      }
-    } catch {
-      // Ignore parse errors from partial writes
-    }
-  }
-
-  private loadGlobalScopeFromFile(): void {
-    try {
-      if (!fs.existsSync(GLOBAL_FILE)) {
-        return;
-      }
-      const globalData = JSON.parse(
-        fs.readFileSync(GLOBAL_FILE, "utf-8"),
-      ) as Record<string, AppState>;
-      const state = globalData[GLOBAL_SCOPE_KEY];
-      if (isAppState(state)) {
-        this.globalState.update(
-          GLOBAL_STORAGE_KEY,
-          this.migrateState(state, "global"),
-        );
-      }
-    } catch {
-      // Ignore parse errors from partial writes
-    }
+  private reportError(error: unknown): void {
+    this.onError(error instanceof Error ? error : new Error(String(error)));
   }
 
   private migrateState(state: AppState, scope: Scope = "project"): AppState {
@@ -231,44 +205,42 @@ export class StorageService {
     return this.migrateState(state, scope);
   }
 
-  private setState(scope: Scope, state: AppState): void {
-    const migrated = this.migrateState(state, scope);
-    if (scope === "global") {
-      this.globalState.update(GLOBAL_STORAGE_KEY, migrated);
-    } else {
-      this.workspaceState.update(STORAGE_KEY, migrated);
-    }
-    this.writeToFile(migrated, scope);
-  }
-
-  private writeToFile(state: AppState, scope: Scope): void {
-    const storageKey = this.fileKeyForScope(scope);
-    if (!storageKey) {
-      return;
-    }
+  /**
+   * Apply a change to the latest saved state, never to the cached copy, so
+   * changes made by agents or other windows survive. `change` returns false
+   * when there is nothing to do. Returns false if the change could not be saved.
+   */
+  private mutate(
+    scope: Scope,
+    change: (state: AppState) => boolean | void,
+  ): boolean {
+    // Used only when the scope has never been written to the data file.
+    const cachedCopy = (): AppState =>
+      JSON.parse(JSON.stringify(this.getState(scope)));
     try {
-      this.writingFile = true;
-      // Read existing global data
-      let globalData: Record<string, AppState> = {};
-      if (fs.existsSync(GLOBAL_FILE)) {
-        try {
-          globalData = JSON.parse(fs.readFileSync(GLOBAL_FILE, "utf-8"));
-        } catch {
-          globalData = {};
+      const key = this.fileKeyForScope(scope);
+      if (!key) {
+        const state = cachedCopy();
+        if (change(state) !== false) {
+          this.updateCache(scope, this.migrateState(state, scope));
         }
+        return true;
       }
-      // Update this scope's entry
-      globalData[storageKey] = state;
-      this.ensureGlobalDirectory();
-      const tempFile = `${GLOBAL_FILE}.${process.pid}.${Date.now()}.tmp`;
-      fs.writeFileSync(tempFile, JSON.stringify(globalData, null, 2), "utf-8");
-      fs.renameSync(tempFile, GLOBAL_FILE);
-      // Small delay before clearing the flag so the watcher event can be ignored
-      setTimeout(() => {
-        this.writingFile = false;
-      }, 100);
-    } catch {
-      this.writingFile = false;
+      const saved = updateDataFile(GLOBAL_FILE, (data) => {
+        const state = this.migrateState(
+          getScopeState(data, key) ?? cachedCopy(),
+          scope,
+        );
+        if (change(state) !== false) {
+          data[key] = this.migrateState(state, scope);
+        }
+        return state;
+      });
+      this.updateCache(scope, saved);
+      return true;
+    } catch (error) {
+      this.reportError(error);
+      return false;
     }
   }
 
@@ -334,156 +306,169 @@ export class StorageService {
 
   // ---- TODO operations ----
 
-  addTodo(scope: Scope, text: string, groupId: string): void {
-    const state = this.getState(scope);
-    const newTodo: TodoItem = {
-      id: generateId(),
-      text,
-      done: false,
-      createdAt: Date.now(),
-      groupId,
-      sortOrder: nextTodoSortOrder(state.todos, groupId),
-    };
-    state.todos.push(newTodo);
-    this.setState(scope, state);
+  addTodo(scope: Scope, text: string, requestedGroupId: string): void {
+    this.mutate(scope, (state) => {
+      const groupId = existingGroupId(state, requestedGroupId);
+      const newTodo: TodoItem = {
+        id: generateId(),
+        text,
+        done: false,
+        createdAt: Date.now(),
+        groupId,
+        sortOrder: nextTodoSortOrder(state.todos, groupId),
+      };
+      state.todos.push(newTodo);
+    });
   }
 
   toggleTodo(scope: Scope, id: string): void {
-    const state = this.getState(scope);
-    const todo = state.todos.find((t) => t.id === id);
-    if (!todo) {
-      return;
-    }
-    todo.done = !todo.done;
-    if (todo.done) {
-      todo.completedAt = Date.now();
-      todo.snoozedUntil = undefined;
-      if (scope === "project" && state.currentTaskId === id) {
-        state.currentTaskId = undefined;
+    // The user is toggling what they can see, which is the cached state.
+    const shown = this.getState(scope).todos.find((t) => t.id === id);
+    this.setTodoDone(scope, id, !shown?.done);
+  }
+
+  private setTodoDone(scope: Scope, id: string, done: boolean): void {
+    this.mutate(scope, (state) => {
+      const todo = state.todos.find((t) => t.id === id);
+      // An agent may already have made the same change.
+      if (!todo || todo.done === done) {
+        return false;
       }
-    } else {
-      todo.completedAt = undefined;
-      const todosInGroup = state.todos.filter(
-        (t) =>
-          t.groupId === todo.groupId &&
-          !t.done &&
-          !t.snoozedUntil &&
-          t.id !== todo.id,
-      );
-      todo.sortOrder = todosInGroup.length;
-    }
-    this.setState(scope, state);
+      todo.done = done;
+      if (todo.done) {
+        todo.completedAt = Date.now();
+        todo.snoozedUntil = undefined;
+        if (scope === "project" && state.currentTaskId === id) {
+          state.currentTaskId = undefined;
+        }
+      } else {
+        todo.completedAt = undefined;
+        const todosInGroup = state.todos.filter(
+          (t) =>
+            t.groupId === todo.groupId &&
+            !t.done &&
+            !t.snoozedUntil &&
+            t.id !== todo.id,
+        );
+        todo.sortOrder = todosInGroup.length;
+      }
+    });
   }
 
   deleteTodo(scope: Scope, id: string): void {
-    const state = this.getState(scope);
-    state.todos = state.todos.filter((t) => t.id !== id);
-    if (scope === "project" && state.currentTaskId === id) {
-      state.currentTaskId = undefined;
-    }
-    this.setState(scope, state);
+    this.mutate(scope, (state) => {
+      state.todos = state.todos.filter((t) => t.id !== id);
+      if (scope === "project" && state.currentTaskId === id) {
+        state.currentTaskId = undefined;
+      }
+    });
   }
 
   editTodo(scope: Scope, id: string, text: string): void {
-    const state = this.getState(scope);
-    const todo = state.todos.find((t) => t.id === id);
-    if (!todo) {
-      return;
-    }
-    todo.text = text;
-    this.setState(scope, state);
+    this.mutate(scope, (state) => {
+      const todo = state.todos.find((t) => t.id === id);
+      if (!todo) {
+        return false;
+      }
+      todo.text = text;
+    });
   }
 
   reorderTodo(
     scope: Scope,
     id: string,
-    newGroupId: string,
+    requestedGroupId: string,
     newSortOrder: number,
   ): void {
-    const state = this.getState(scope);
-    const todo = state.todos.find((t) => t.id === id);
-    if (!todo) {
-      return;
-    }
+    this.mutate(scope, (state) => {
+      const newGroupId = existingGroupId(state, requestedGroupId);
+      const todo = state.todos.find((t) => t.id === id);
+      if (!todo) {
+        return false;
+      }
 
-    const oldGroupId = todo.groupId;
-    todo.groupId = newGroupId;
+      const oldGroupId = todo.groupId;
+      todo.groupId = newGroupId;
 
-    // Renumber target group
-    const targetGroupTodos = state.todos
-      .filter(
-        (t) =>
-          t.groupId === newGroupId && !t.done && !t.snoozedUntil && t.id !== id,
-      )
-      .sort((a, b) => a.sortOrder - b.sortOrder);
-    targetGroupTodos.splice(newSortOrder, 0, todo);
-    targetGroupTodos.forEach((t, i) => {
-      t.sortOrder = i;
-    });
-
-    // Renumber source group if moved between groups
-    if (oldGroupId !== newGroupId) {
-      const sourceGroupTodos = state.todos
-        .filter((t) => t.groupId === oldGroupId && !t.done && !t.snoozedUntil)
+      // Renumber target group
+      const targetGroupTodos = state.todos
+        .filter(
+          (t) =>
+            t.groupId === newGroupId &&
+            !t.done &&
+            !t.snoozedUntil &&
+            t.id !== id,
+        )
         .sort((a, b) => a.sortOrder - b.sortOrder);
-      sourceGroupTodos.forEach((t, i) => {
+      targetGroupTodos.splice(newSortOrder, 0, todo);
+      targetGroupTodos.forEach((t, i) => {
         t.sortOrder = i;
       });
-    }
 
-    this.setState(scope, state);
+      // Renumber source group if moved between groups
+      if (oldGroupId !== newGroupId) {
+        const sourceGroupTodos = state.todos
+          .filter((t) => t.groupId === oldGroupId && !t.done && !t.snoozedUntil)
+          .sort((a, b) => a.sortOrder - b.sortOrder);
+        sourceGroupTodos.forEach((t, i) => {
+          t.sortOrder = i;
+        });
+      }
+    });
   }
 
   snoozeTodo(scope: Scope, id: string, until: number): void {
     if (until <= Date.now()) {
       return;
     }
-    const state = this.getState(scope);
-    const todo = state.todos.find((t) => t.id === id && !t.done);
-    if (!todo) {
-      return;
-    }
-    todo.snoozedUntil = until;
-    if (scope === "project" && state.currentTaskId === id) {
-      state.currentTaskId = undefined;
-    }
-    this.renumberGroup(state, todo.groupId);
-    this.setState(scope, state);
+    this.mutate(scope, (state) => {
+      const todo = state.todos.find((t) => t.id === id && !t.done);
+      if (!todo) {
+        return false;
+      }
+      todo.snoozedUntil = until;
+      if (scope === "project" && state.currentTaskId === id) {
+        state.currentTaskId = undefined;
+      }
+      this.renumberGroup(state, todo.groupId);
+    });
   }
 
   unsnoozeTodo(scope: Scope, id: string): void {
-    const state = this.getState(scope);
-    const todo = state.todos.find((t) => t.id === id && !t.done);
-    if (!todo) {
-      return;
-    }
-    todo.snoozedUntil = undefined;
-    const todosInGroup = state.todos.filter(
-      (t) =>
-        t.groupId === todo.groupId && !t.done && !t.snoozedUntil && t.id !== id,
-    );
-    todo.sortOrder = todosInGroup.length;
-    this.setState(scope, state);
+    this.mutate(scope, (state) => {
+      const todo = state.todos.find((t) => t.id === id && !t.done);
+      if (!todo) {
+        return false;
+      }
+      todo.snoozedUntil = undefined;
+      const todosInGroup = state.todos.filter(
+        (t) =>
+          t.groupId === todo.groupId &&
+          !t.done &&
+          !t.snoozedUntil &&
+          t.id !== id,
+      );
+      todo.sortOrder = todosInGroup.length;
+    });
   }
 
   setCurrentTask(id: string | null): void {
-    const state = this.getState("project");
-    if (!id) {
-      state.currentTaskId = undefined;
-      this.setState("project", state);
-      return;
-    }
-    const todo = state.todos.find(
-      (t) =>
-        t.id === id &&
-        !t.done &&
-        (!t.snoozedUntil || t.snoozedUntil <= Date.now()),
-    );
-    if (!todo) {
-      return;
-    }
-    state.currentTaskId = id;
-    this.setState("project", state);
+    this.mutate("project", (state) => {
+      if (!id) {
+        state.currentTaskId = undefined;
+        return;
+      }
+      const todo = state.todos.find(
+        (t) =>
+          t.id === id &&
+          !t.done &&
+          (!t.snoozedUntil || t.snoozedUntil <= Date.now()),
+      );
+      if (!todo) {
+        return false;
+      }
+      state.currentTaskId = id;
+    });
   }
 
   private renumberGroup(state: AppState, groupId: string): void {
@@ -498,148 +483,145 @@ export class StorageService {
   // ---- Group operations ----
 
   addGroup(scope: Scope, name: string): void {
-    const state = this.getState(scope);
-    const newGroup: TodoGroup = {
-      id: generateId(),
-      name,
-      sortOrder: state.groups.length,
-      collapsed: false,
-    };
-    state.groups.push(newGroup);
-    this.setState(scope, state);
+    this.mutate(scope, (state) => {
+      const newGroup: TodoGroup = {
+        id: generateId(),
+        name,
+        sortOrder: state.groups.length,
+        collapsed: false,
+      };
+      state.groups.push(newGroup);
+    });
   }
 
   renameGroup(scope: Scope, id: string, name: string): void {
-    const state = this.getState(scope);
-    const group = state.groups.find((g) => g.id === id);
-    if (!group) {
-      return;
-    }
-    group.name = name;
-    this.setState(scope, state);
+    this.mutate(scope, (state) => {
+      const group = state.groups.find((g) => g.id === id);
+      if (!group) {
+        return false;
+      }
+      group.name = name;
+    });
   }
 
   deleteGroup(scope: Scope, id: string): void {
-    const state = this.getState(scope);
-    // Move todos from deleted group to ungrouped
-    state.todos.forEach((t) => {
-      if (t.groupId === id) {
-        t.groupId = "";
-      }
-    });
-    state.groups = state.groups.filter((g) => g.id !== id);
-    state.groups
-      .sort((a, b) => a.sortOrder - b.sortOrder)
-      .forEach((g, i) => {
-        g.sortOrder = i;
+    this.mutate(scope, (state) => {
+      // Move todos from deleted group to ungrouped
+      state.todos.forEach((t) => {
+        if (t.groupId === id) {
+          t.groupId = "";
+        }
       });
-    this.setState(scope, state);
+      state.groups = state.groups.filter((g) => g.id !== id);
+      state.groups
+        .sort((a, b) => a.sortOrder - b.sortOrder)
+        .forEach((g, i) => {
+          g.sortOrder = i;
+        });
+    });
   }
 
   reorderGroup(scope: Scope, id: string, newSortOrder: number): void {
-    const state = this.getState(scope);
-    const group = state.groups.find((g) => g.id === id);
-    if (!group) {
-      return;
-    }
-    const sorted = state.groups
-      .filter((g) => g.id !== id)
-      .sort((a, b) => a.sortOrder - b.sortOrder);
-    sorted.splice(newSortOrder, 0, group);
-    sorted.forEach((g, i) => {
-      g.sortOrder = i;
+    this.mutate(scope, (state) => {
+      const group = state.groups.find((g) => g.id === id);
+      if (!group) {
+        return false;
+      }
+      const sorted = state.groups
+        .filter((g) => g.id !== id)
+        .sort((a, b) => a.sortOrder - b.sortOrder);
+      sorted.splice(newSortOrder, 0, group);
+      sorted.forEach((g, i) => {
+        g.sortOrder = i;
+      });
+      state.groups = sorted;
     });
-    state.groups = sorted;
-    this.setState(scope, state);
   }
 
   toggleGroupCollapse(scope: Scope, id: string): void {
-    const state = this.getState(scope);
-    const group = state.groups.find((g) => g.id === id);
-    if (!group) {
-      return;
-    }
-    group.collapsed = !group.collapsed;
-    this.setState(scope, state);
+    this.mutate(scope, (state) => {
+      const group = state.groups.find((g) => g.id === id);
+      if (!group) {
+        return false;
+      }
+      group.collapsed = !group.collapsed;
+    });
   }
 
   restoreTodo(scope: Scope, id: string): void {
-    this.toggleTodo(scope, id);
+    this.setTodoDone(scope, id, false);
   }
 
   cleanupExpiredArchive(): void {
-    let changed = false;
     for (const scope of ["project", "global"] as Scope[]) {
-      const state = this.getState(scope);
-      const now = Date.now();
-      const before = state.todos.length;
-      state.todos = state.todos.filter((t) => {
-        if (t.done && t.completedAt) {
-          return now - t.completedAt < ARCHIVE_EXPIRY_MS;
-        }
-        return true;
+      this.mutate(scope, (state) => {
+        const now = Date.now();
+        const before = state.todos.length;
+        state.todos = state.todos.filter(
+          (t) =>
+            !t.done ||
+            !t.completedAt ||
+            now - t.completedAt < ARCHIVE_EXPIRY_MS,
+        );
+        return state.todos.length !== before;
       });
-      if (state.todos.length !== before) {
-        this.setState(scope, state);
-        changed = true;
-      }
     }
-    void changed;
   }
 
   // ---- Note operations ----
 
-  addNote(scope: Scope, content: string): NoteItem {
-    const state = this.getState(scope);
-    const newNote: NoteItem = {
-      id: generateId(),
-      content,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-      sortOrder: state.notes.length,
-    };
-    state.notes.push(newNote);
-    this.setState(scope, state);
-    return newNote;
+  addNote(scope: Scope, content: string): NoteItem | undefined {
+    let newNote: NoteItem | undefined;
+    const saved = this.mutate(scope, (state) => {
+      newNote = {
+        id: generateId(),
+        content,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        sortOrder: state.notes.length,
+      };
+      state.notes.push(newNote);
+    });
+    return saved ? newNote : undefined;
   }
 
   editNote(scope: Scope, id: string, content: string): void {
-    const state = this.getState(scope);
-    const note = state.notes.find((n) => n.id === id);
-    if (!note) {
-      return;
-    }
-    note.content = content;
-    note.updatedAt = Date.now();
-    this.setState(scope, state);
+    this.mutate(scope, (state) => {
+      const note = state.notes.find((n) => n.id === id);
+      if (!note) {
+        return false;
+      }
+      note.content = content;
+      note.updatedAt = Date.now();
+    });
   }
 
   deleteNote(scope: Scope, id: string): void {
-    const state = this.getState(scope);
-    state.notes = state.notes.filter((n) => n.id !== id);
-    // Renumber sort orders
-    state.notes
-      .sort((a, b) => a.sortOrder - b.sortOrder)
-      .forEach((n, i) => {
-        n.sortOrder = i;
-      });
-    this.setState(scope, state);
+    this.mutate(scope, (state) => {
+      state.notes = state.notes.filter((n) => n.id !== id);
+      // Renumber sort orders
+      state.notes
+        .sort((a, b) => a.sortOrder - b.sortOrder)
+        .forEach((n, i) => {
+          n.sortOrder = i;
+        });
+    });
   }
 
   reorderNote(scope: Scope, id: string, newSortOrder: number): void {
-    const state = this.getState(scope);
-    const note = state.notes.find((n) => n.id === id);
-    if (!note) {
-      return;
-    }
-    const sorted = state.notes
-      .filter((n) => n.id !== id)
-      .sort((a, b) => a.sortOrder - b.sortOrder);
-    sorted.splice(newSortOrder, 0, note);
-    sorted.forEach((n, i) => {
-      n.sortOrder = i;
+    this.mutate(scope, (state) => {
+      const note = state.notes.find((n) => n.id === id);
+      if (!note) {
+        return false;
+      }
+      const sorted = state.notes
+        .filter((n) => n.id !== id)
+        .sort((a, b) => a.sortOrder - b.sortOrder);
+      sorted.splice(newSortOrder, 0, note);
+      sorted.forEach((n, i) => {
+        n.sortOrder = i;
+      });
+      state.notes = sorted;
     });
-    state.notes = sorted;
-    this.setState(scope, state);
   }
 }

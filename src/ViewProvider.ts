@@ -148,11 +148,13 @@ export class ViewProvider implements vscode.WebviewViewProvider {
         break;
       case "addNote": {
         const note = this.storage.addNote(message.scope, message.content);
-        this.postMessageToWebview({
-          type: "noteCreated",
-          id: note.id,
-          scope: message.scope,
-        });
+        if (note) {
+          this.postMessageToWebview({
+            type: "noteCreated",
+            id: note.id,
+            scope: message.scope,
+          });
+        }
         this.onStateChanged();
         break;
       }

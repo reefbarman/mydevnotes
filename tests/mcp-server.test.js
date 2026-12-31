@@ -210,9 +210,18 @@ test("MCP read tools return images and edits preserve attachment placeholders", 
     arguments: { scope: "project" },
   });
   const notesText = resultText(notesResult);
-  const noteImages = resultImages(notesResult);
   assert.match(notesText, /\[attachments: img-1, img-2\].*\(id: note-1\)/);
   assert.match(notesText, /\[attachments: img-1\].*\(id: note-2\)/);
+  assert.equal(resultImages(notesResult).length, 0);
+  assert.ok(!JSON.stringify(notesResult).includes(PNG_DATA));
+
+  const fullNoteResult = await client.callTool({
+    name: "get_note",
+    arguments: {
+      items: [{ id: note.id }, { content_match: "second REFERENCE" }],
+    },
+  });
+  const noteImages = resultImages(fullNoteResult);
   assert.equal(noteImages.length, 3);
   assertImage(noteImages[0], {
     attachmentId: "img-1",
@@ -231,17 +240,10 @@ test("MCP read tools return images and edits preserve attachment placeholders", 
     alt: "other",
   });
 
-  const fullNoteResult = await client.callTool({
-    name: "get_note",
-    arguments: {
-      items: [{ id: note.id }, { content_match: "second REFERENCE" }],
-    },
-  });
   assert.equal(
     fullNoteResult.content[0].text,
     `Note (id: note-1):\n${"Long reference text ".repeat(8)}![reference](attachment:img-1) ![demo](attachment:img-2)\n\nNote (id: note-2):\nSecond reference ![other](attachment:img-1)`,
   );
-  assert.deepEqual(resultImages(fullNoteResult), noteImages);
 
   const partialNoteResult = await client.callTool({
     name: "get_note",
@@ -250,7 +252,7 @@ test("MCP read tools return images and edits preserve attachment placeholders", 
   assert.ok(!partialNoteResult.isError);
   assert.match(
     resultText(partialNoteResult),
-    /FAIL: No note matching "missing"/,
+    /1 of 2 items failed\.\nFAIL: No note with id "missing"/,
   );
   assert.match(resultText(partialNoteResult), /Second reference/);
 

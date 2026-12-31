@@ -9,9 +9,20 @@ import { ViewProvider } from "./ViewProvider";
 const MAX_WAKE_DELAY_MS = 24 * 60 * 60 * 1000;
 
 export function activate(context: vscode.ExtensionContext) {
+  // Repeated failures (e.g. a damaged data file) share one notification.
+  const visibleErrors = new Set<string>();
   const storage = new StorageService(
     context.workspaceState,
     context.globalState,
+    ({ message }) => {
+      if (visibleErrors.has(message)) {
+        return;
+      }
+      visibleErrors.add(message);
+      vscode.window
+        .showErrorMessage(`My Dev Notes could not access your data: ${message}`)
+        .then(() => visibleErrors.delete(message));
+    },
   );
   let provider: ViewProvider;
   let wakeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -81,23 +92,14 @@ export function activate(context: vscode.ExtensionContext) {
       ),
     );
 
-    watcher.onDidChange(() => {
-      if (storage.isWriting) {
-        return;
-      }
+    const reload = () => {
+      // False for our own writes, which are already in the cache.
       if (storage.loadFromFile()) {
         refreshAll();
       }
-    });
-
-    watcher.onDidCreate(() => {
-      if (storage.isWriting) {
-        return;
-      }
-      if (storage.loadFromFile()) {
-        refreshAll();
-      }
-    });
+    };
+    watcher.onDidChange(reload);
+    watcher.onDidCreate(reload);
 
     context.subscriptions.push(watcher);
 

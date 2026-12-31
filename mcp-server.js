@@ -10,16 +10,21 @@ const { McpServer } = require("@modelcontextprotocol/sdk/server/mcp.js");
 const {
   StdioServerTransport,
 } = require("@modelcontextprotocol/sdk/server/stdio.js");
+const { ErrorCode } = require("@modelcontextprotocol/sdk/types.js");
 const { z } = require("zod");
-const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const { fileURLToPath } = require("url");
 
 const { version } = require("./package.json");
+const {
+  getScopeState,
+  readDataFile,
+  updateDataFile,
+} = require("./src/dataFile.js");
 
-const GLOBAL_DIR = path.join(os.homedir(), ".mydevnotes");
-const GLOBAL_FILE = path.join(GLOBAL_DIR, "data.json");
+const GLOBAL_FILE = path.join(os.homedir(), ".mydevnotes", "data.json");
+const ROOTS_TIMEOUT_MS = 5000;
 const workspaceArg = process.argv.find(
   (arg) => arg === "--workspace" || arg.startsWith("--workspace="),
 );
@@ -60,6 +65,18 @@ const scopeSchema = z
     "Data scope: project (current workspace) or global (visible everywhere). Defaults to project.",
   );
 
+// Hints that let clients auto-approve reads and warn before data is lost.
+const READ = { readOnlyHint: true, openWorldHint: false };
+// Not idempotent: repeating a text match can resolve to a different item.
+const WRITE = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false,
+};
+// Deletes or overwrites the user's content.
+const DESTRUCTIVE = { ...WRITE, destructiveHint: true };
+
 // ---- State helpers ----
 
 function emptyState() {
@@ -76,10 +93,17 @@ async function resolveWorkspaceKey() {
       try {
         if (server.server.getClientCapabilities()?.roots) {
           ({ roots } = await server.server.listRoots(undefined, {
-            timeout: 2000,
+            timeout: ROOTS_TIMEOUT_MS,
           }));
         }
       } catch (error) {
+        if (error.code === ErrorCode.RequestTimeout) {
+          // The client may just be busy. Guessing could use another project's
+          // data, so fail this call and ask again on the next one.
+          throw new Error(
+            "The MCP client did not report its workspace in time, so the project is unknown. Nothing was read or changed. Try again, use global scope, or configure --workspace.",
+          );
+        }
         process.stderr.write(
           `My Dev Notes: unable to list MCP roots; using process.cwd(): ${error.message}\n`,
         );
@@ -120,7 +144,9 @@ async function resolveWorkspaceKey() {
       }
       workspaceKeyResolved = true;
       return workspaceKey;
-    })();
+    })().finally(() => {
+      workspaceKeyPromise = undefined;
+    });
   }
   return workspaceKeyPromise;
 }
@@ -136,10 +162,6 @@ function stateKey(scope = "project") {
     throw new Error("Project workspace has not been resolved.");
   }
   return scope === "global" ? GLOBAL_SCOPE_KEY : workspaceKey;
-}
-
-function isAppState(value) {
-  return value && Array.isArray(value.todos) && Array.isArray(value.groups);
 }
 
 function migrateState(state, scope = "project") {
@@ -168,73 +190,118 @@ function migrateState(state, scope = "project") {
 }
 
 function readState(scope = "project") {
-  const storageKey = stateKey(scope);
-  try {
-    if (fs.existsSync(GLOBAL_FILE)) {
-      const data = fs.readFileSync(GLOBAL_FILE, "utf-8");
-      const globalData = JSON.parse(data);
-      const state = globalData[storageKey];
-      if (isAppState(state)) {
-        return migrateState(state, scope);
-      }
-    }
-  } catch {
-    /* ignore */
-  }
-  return emptyState();
+  const state = getScopeState(readDataFile(GLOBAL_FILE), stateKey(scope));
+  return migrateState(state ?? emptyState(), scope);
 }
 
-function writeState(state, scope = "project") {
-  const storageKey = stateKey(scope);
-  if (!fs.existsSync(GLOBAL_DIR)) {
-    fs.mkdirSync(GLOBAL_DIR, { recursive: true });
-  }
-  let globalData = {};
-  try {
-    if (fs.existsSync(GLOBAL_FILE)) {
-      globalData = JSON.parse(fs.readFileSync(GLOBAL_FILE, "utf-8"));
+/**
+ * Apply `change` to freshly read state while holding the file lock, and save
+ * unless the response it returns is an error. `change` must be synchronous.
+ */
+async function updateState(scope, change) {
+  await prepareScope(scope);
+  const key = stateKey(scope);
+  return updateDataFile(GLOBAL_FILE, (data) => {
+    const state = migrateState(
+      getScopeState(data, key) ?? emptyState(),
+      scope,
+    );
+    const response = change(state);
+    if (!response.isError) {
+      data[key] = migrateState(state, scope);
     }
-  } catch {
-    globalData = {};
-  }
-  globalData[storageKey] = migrateState(state, scope);
-  const tempFile = `${GLOBAL_FILE}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tempFile, JSON.stringify(globalData, null, 2), "utf-8");
-  fs.renameSync(tempFile, GLOBAL_FILE);
+    return response;
+  });
 }
 
 function generateId() {
   return Date.now().toString(36) + Math.random().toString(36).substring(2, 9);
 }
 
-function findTodo(todos, { id, text_match }) {
+/** Single-line, image-free summary for lists and messages. */
+function preview(text, maxLength = 60) {
+  const oneLine = extractMarkdownImages(text, []).replace(/\s+/g, " ").trim();
+  return oneLine.length > maxLength
+    ? `${oneLine.slice(0, maxLength)}...`
+    : oneLine;
+}
+
+/**
+ * Resolve a reference to exactly one item. An exact text match wins over
+ * substring matches; anything still ambiguous is an error, never a guess.
+ */
+function findOne(items, { id, match, matchField, kind, textOf }) {
   if (id) {
-    return todos.find((t) => t.id === id);
+    const item = items.find((candidate) => candidate.id === id);
+    return item ? { item } : { error: `FAIL: No ${kind} with id "${id}"` };
   }
-  if (text_match) {
-    const lower = text_match.toLowerCase();
-    return (
-      todos.find((t) => t.text.toLowerCase() === lower) ||
-      todos.find((t) => t.text.toLowerCase().includes(lower))
-    );
+  const wanted = match?.trim().toLowerCase();
+  if (!wanted) {
+    return { error: `FAIL: Provide an id or ${matchField}` };
   }
-  return undefined;
+  // Match the text agents see, not base64 image data.
+  const visible = items.map((item) => ({
+    item,
+    text: extractMarkdownImages(textOf(item), []).trim().toLowerCase(),
+  }));
+  const exact = visible.filter(({ text }) => text === wanted);
+  const matches = exact.length
+    ? exact
+    : visible.filter(({ text }) => text.includes(wanted));
+  if (matches.length === 1) {
+    return { item: matches[0].item };
+  }
+  if (matches.length === 0) {
+    return { error: `FAIL: No ${kind} matching "${match}"` };
+  }
+  const shown = matches
+    .slice(0, 10)
+    .map(({ item }) => `    - ${preview(textOf(item))} (id: ${item.id})`);
+  if (matches.length > shown.length) {
+    shown.push(`    - ...and ${matches.length - shown.length} more`);
+  }
+  return {
+    error: `FAIL: "${match}" matches ${matches.length} items. Retry with one of these ids:\n${shown.join("\n")}`,
+  };
+}
+
+function findTodo(todos, { id, text_match }, kind = "TODO") {
+  return findOne(todos, {
+    id,
+    match: text_match,
+    matchField: "text_match",
+    kind,
+    textOf: (todo) => todo.text,
+  });
 }
 
 function findNote(notes, { id, content_match }) {
-  if (id) {
-    return notes.find((n) => n.id === id);
-  }
-  if (content_match) {
-    const lower = content_match.toLowerCase();
-    return notes.find((n) => n.content.toLowerCase().includes(lower));
-  }
-  return undefined;
+  return findOne(notes, {
+    id,
+    match: content_match,
+    matchField: "content_match",
+    kind: "note",
+    textOf: (note) => note.content,
+  });
 }
 
-/** Normalize literal \n sequences to real newlines (MCP transports may escape them) */
-function normalizeNewlines(str) {
-  return str.replace(/\\n/g, "\n");
+function findGroup(state, name) {
+  const lower = name.toLowerCase();
+  return state.groups.find((group) => group.name.toLowerCase() === lower);
+}
+
+function groupNotFound(state, name) {
+  const names = state.groups.map((group) => `"${group.name}"`).join(", ");
+  return `Group "${name}" not found. ${names ? `Available groups: ${names}` : "There are no groups in this scope"}.`;
+}
+
+/** Parse a wake time. A date without a time means the start of that local day. */
+function parseWakeTime(until) {
+  if (typeof until === "number") return until;
+  const text = until.trim();
+  return new Date(
+    /^\d{4}-\d{2}-\d{2}$/.test(text) ? `${text}T00:00` : text,
+  ).getTime();
 }
 
 // Keep in sync with webview/App.tsx tag parsing.
@@ -300,18 +367,54 @@ function extractMarkdownImages(markdown, attachments, source = {}) {
   );
 }
 
-function restoreMarkdownImages(markdown, existingMarkdown) {
+/** Attachment references in `markdown` that name no image in `existingMarkdown`. */
+function unknownImageRefs(markdown, existingMarkdown = "") {
+  const attachments = [];
+  const existing = extractMarkdownImages(existingMarkdown, attachments);
+  const known = new Set(attachments.map(({ id }) => id));
+  // References the user wrote literally, e.g. in a note about this syntax.
+  for (const [, , id] of existing.matchAll(ATTACHMENT_MARKDOWN_RE)) {
+    known.add(id.toLowerCase());
+  }
+  return [
+    ...new Set(
+      [...markdown.matchAll(ATTACHMENT_MARKDOWN_RE)]
+        .map(([, , id]) => id.toLowerCase())
+        .filter((id) => !known.has(id)),
+    ),
+  ];
+}
+
+/** Replace an item's text, restoring its embedded images from references. */
+function editMarkdown(newMarkdown, existingMarkdown) {
+  if (!newMarkdown.trim()) {
+    return { error: "new text is blank; use the delete tool to remove it" };
+  }
+  const unknown = unknownImageRefs(newMarkdown, existingMarkdown);
+  if (unknown.length > 0) {
+    return {
+      error: `it has no embedded image ${unknown.join(", ")}; keep the attachment references exactly as they were read`,
+    };
+  }
   const attachments = [];
   extractMarkdownImages(existingMarkdown, attachments);
-  const attachmentsById = new Map(
-    attachments.map((attachment) => [attachment.id, attachment]),
-  );
-  return markdown.replace(ATTACHMENT_MARKDOWN_RE, (match, alt, id) => {
-    const attachment = attachmentsById.get(id.toLowerCase());
-    return attachment
-      ? `![${alt}](data:${attachment.mimeType};base64,${attachment.data})`
-      : match;
-  });
+  const byId = new Map(attachments.map((image) => [image.id, image]));
+  return {
+    text: newMarkdown.replace(ATTACHMENT_MARKDOWN_RE, (match, alt, id) => {
+      const image = byId.get(id.toLowerCase());
+      return image
+        ? `![${alt}](data:${image.mimeType};base64,${image.data})`
+        : match;
+    }),
+  };
+}
+
+/** Images can't be attached by reference when adding, so say so. */
+function addedImageWarning(markdown) {
+  const unknown = unknownImageRefs(markdown);
+  return unknown.length > 0
+    ? ` WARNING: ${unknown.join(", ")} will not display; images cannot be copied by reference`
+    : "";
 }
 
 function formatTodos(
@@ -397,7 +500,21 @@ function textResponse(text, isError = false) {
   return contentResponse(extractMarkdownImages(text, []), [], isError);
 }
 
-function todosResponse(todos, groups, options = {}, prefix = "") {
+/** Report per-item results; an error only if every item failed. */
+function itemsResponse(results, attachments = [], separator = "\n") {
+  const failed = results.filter((result) => result.startsWith("FAIL:")).length;
+  const summary =
+    failed > 0 && failed < results.length
+      ? `${failed} of ${results.length} items failed.\n`
+      : "";
+  return contentResponse(
+    extractMarkdownImages(summary + results.join(separator), []),
+    attachments,
+    failed === results.length,
+  );
+}
+
+function todosResponse(todos, groups, options = {}) {
   const attachments = [];
   const safeTodos = todos.map((todo) => ({
     ...todo,
@@ -406,9 +523,7 @@ function todosResponse(todos, groups, options = {}, prefix = "") {
       sourceId: todo.id,
     }),
   }));
-  const formatted = formatTodos(safeTodos, groups, options);
-  const text = prefix ? `${prefix}\n${formatted}` : formatted;
-  return contentResponse(text, attachments);
+  return contentResponse(formatTodos(safeTodos, groups, options), attachments);
 }
 
 function todoResponse(todo, formatText) {
@@ -450,6 +565,7 @@ server.tool(
       .optional()
       .describe("Include snoozed TODOs. Defaults to false."),
   },
+  READ,
   async ({ scope = "project", group_name, tag, include_snoozed = false }) => {
     await prepareScope(scope);
     const state = readState(scope);
@@ -460,16 +576,9 @@ server.tool(
         (include_snoozed || !t.snoozedUntil || t.snoozedUntil <= now),
     );
     if (group_name) {
-      const group = state.groups.find(
-        (g) => g.name.toLowerCase() === group_name.toLowerCase(),
-      );
+      const group = findGroup(state, group_name);
       if (!group) {
-        return todosResponse(
-          todos,
-          state.groups,
-          { currentTaskId: state.currentTaskId },
-          `No group found with name "${group_name}". Active TODOs:`,
-        );
+        return textResponse(groupNotFound(state, group_name), true);
       }
       todos = todos.filter((t) => t.groupId === group.id);
     }
@@ -494,16 +603,15 @@ server.tool(
     scope: scopeSchema,
     group_name: z.string().optional().describe("Filter by group name"),
   },
+  READ,
   async ({ scope = "project", group_name }) => {
     await prepareScope(scope);
     const state = readState(scope);
     let todos = state.todos.filter((t) => t.done);
     if (group_name) {
-      const group = state.groups.find(
-        (g) => g.name.toLowerCase() === group_name.toLowerCase(),
-      );
+      const group = findGroup(state, group_name);
       if (!group) {
-        return textResponse(`No group found with name "${group_name}".`, true);
+        return textResponse(groupNotFound(state, group_name), true);
       }
       todos = todos.filter((t) => t.groupId === group.id);
     }
@@ -519,7 +627,9 @@ const todoRef = z.object({
   text_match: z
     .string()
     .optional()
-    .describe("Text to match (case-insensitive substring)"),
+    .describe(
+      "Text to match (case-insensitive substring). Fails if several TODOs match.",
+    ),
   id: z
     .string()
     .optional()
@@ -544,37 +654,42 @@ server.tool(
       .min(1)
       .describe("TODOs to add"),
   },
+  WRITE,
   async ({ scope = "project", items }) => {
-    await prepareScope(scope);
-    const state = readState(scope);
-    const results = [];
-    for (const item of items) {
-      let groupId = "";
-      if (item.group_name) {
-        const group = state.groups.find(
-          (g) => g.name.toLowerCase() === item.group_name.toLowerCase(),
-        );
-        if (!group) {
-          results.push(`FAIL: Group "${item.group_name}" not found`);
+    return updateState(scope, (state) => {
+      const results = [];
+      for (const item of items) {
+        if (!item.text.trim()) {
+          results.push("FAIL: TODO text is blank");
           continue;
         }
-        groupId = group.id;
+        let groupId = "";
+        if (item.group_name) {
+          const group = findGroup(state, item.group_name);
+          if (!group) {
+            results.push(`FAIL: ${groupNotFound(state, item.group_name)}`);
+            continue;
+          }
+          groupId = group.id;
+        }
+        const id = generateId();
+        state.todos.push({
+          id,
+          text: item.text,
+          done: false,
+          createdAt: Date.now(),
+          groupId,
+          sortOrder: nextTodoSortOrder(state.todos, groupId),
+        });
+        const name = groupId
+          ? state.groups.find((g) => g.id === groupId)?.name
+          : "Ungrouped";
+        results.push(
+          `Added (${scope}): "${item.text}" (${name}) (id: ${id})${addedImageWarning(item.text)}`,
+        );
       }
-      state.todos.push({
-        id: generateId(),
-        text: item.text,
-        done: false,
-        createdAt: Date.now(),
-        groupId,
-        sortOrder: nextTodoSortOrder(state.todos, groupId),
-      });
-      const name = groupId
-        ? state.groups.find((g) => g.id === groupId)?.name
-        : "Ungrouped";
-      results.push(`Added (${scope}): "${item.text}" (${name})`);
-    }
-    writeState(state, scope);
-    return textResponse(results.join("\n"));
+      return itemsResponse(results);
+    });
   },
 );
 
@@ -585,31 +700,30 @@ server.tool(
     scope: scopeSchema,
     items: z.array(todoRef).min(1).describe("TODOs to complete"),
   },
+  WRITE,
   async ({ scope = "project", items }) => {
-    await prepareScope(scope);
-    const state = readState(scope);
-    const results = [];
-    for (const item of items) {
-      const todo = findTodo(
-        state.todos.filter((t) => !t.done),
-        item,
-      );
-      if (!todo) {
-        results.push(
-          `FAIL: No active TODO matching "${item.id || item.text_match}"`,
+    return updateState(scope, (state) => {
+      const results = [];
+      for (const item of items) {
+        const { item: todo, error } = findTodo(
+          state.todos.filter((t) => !t.done),
+          item,
+          "active TODO",
         );
-        continue;
+        if (error) {
+          results.push(error);
+          continue;
+        }
+        todo.done = true;
+        todo.completedAt = Date.now();
+        todo.snoozedUntil = undefined;
+        if (scope === "project" && state.currentTaskId === todo.id) {
+          state.currentTaskId = undefined;
+        }
+        results.push(`Completed: "${todo.text}"`);
       }
-      todo.done = true;
-      todo.completedAt = Date.now();
-      todo.snoozedUntil = undefined;
-      if (scope === "project" && state.currentTaskId === todo.id) {
-        state.currentTaskId = undefined;
-      }
-      results.push(`Completed: "${todo.text}"`);
-    }
-    writeState(state, scope);
-    return textResponse(results.join("\n"));
+      return itemsResponse(results);
+    });
   },
 );
 
@@ -620,36 +734,35 @@ server.tool(
     scope: scopeSchema,
     items: z.array(todoRef).min(1).describe("TODOs to restore"),
   },
+  WRITE,
   async ({ scope = "project", items }) => {
-    await prepareScope(scope);
-    const state = readState(scope);
-    const results = [];
-    for (const item of items) {
-      const todo = findTodo(
-        state.todos.filter((t) => t.done),
-        item,
-      );
-      if (!todo) {
-        results.push(
-          `FAIL: No completed TODO matching "${item.id || item.text_match}"`,
+    return updateState(scope, (state) => {
+      const results = [];
+      for (const item of items) {
+        const { item: todo, error } = findTodo(
+          state.todos.filter((t) => t.done),
+          item,
+          "completed TODO",
         );
-        continue;
+        if (error) {
+          results.push(error);
+          continue;
+        }
+        todo.done = false;
+        todo.completedAt = undefined;
+        todo.snoozedUntil = undefined;
+        const todosInGroup = state.todos.filter(
+          (t) =>
+            t.groupId === todo.groupId &&
+            !t.done &&
+            !t.snoozedUntil &&
+            t.id !== todo.id,
+        );
+        todo.sortOrder = todosInGroup.length;
+        results.push(`Restored: "${todo.text}"`);
       }
-      todo.done = false;
-      todo.completedAt = undefined;
-      todo.snoozedUntil = undefined;
-      const todosInGroup = state.todos.filter(
-        (t) =>
-          t.groupId === todo.groupId &&
-          !t.done &&
-          !t.snoozedUntil &&
-          t.id !== todo.id,
-      );
-      todo.sortOrder = todosInGroup.length;
-      results.push(`Restored: "${todo.text}"`);
-    }
-    writeState(state, scope);
-    return textResponse(results.join("\n"));
+      return itemsResponse(results);
+    });
   },
 );
 
@@ -660,24 +773,24 @@ server.tool(
     scope: scopeSchema,
     items: z.array(todoRef).min(1).describe("TODOs to delete"),
   },
+  DESTRUCTIVE,
   async ({ scope = "project", items }) => {
-    await prepareScope(scope);
-    const state = readState(scope);
-    const results = [];
-    for (const item of items) {
-      const todo = findTodo(state.todos, item);
-      if (!todo) {
-        results.push(`FAIL: No TODO matching "${item.id || item.text_match}"`);
-        continue;
+    return updateState(scope, (state) => {
+      const results = [];
+      for (const item of items) {
+        const { item: todo, error } = findTodo(state.todos, item);
+        if (error) {
+          results.push(error);
+          continue;
+        }
+        state.todos = state.todos.filter((t) => t !== todo);
+        if (scope === "project" && state.currentTaskId === todo.id) {
+          state.currentTaskId = undefined;
+        }
+        results.push(`Deleted: "${todo.text}"`);
       }
-      state.todos = state.todos.filter((t) => t.id !== todo.id);
-      if (scope === "project" && state.currentTaskId === todo.id) {
-        state.currentTaskId = undefined;
-      }
-      results.push(`Deleted: "${todo.text}"`);
-    }
-    writeState(state, scope);
-    return textResponse(results.join("\n"));
+      return itemsResponse(results);
+    });
   },
 );
 
@@ -695,22 +808,27 @@ server.tool(
       .min(1)
       .describe("TODOs to edit"),
   },
+  DESTRUCTIVE,
   async ({ scope = "project", items }) => {
-    await prepareScope(scope);
-    const state = readState(scope);
-    const results = [];
-    for (const item of items) {
-      const todo = findTodo(state.todos, item);
-      if (!todo) {
-        results.push(`FAIL: No TODO matching "${item.id || item.text_match}"`);
-        continue;
+    return updateState(scope, (state) => {
+      const results = [];
+      for (const item of items) {
+        const { item: todo, error } = findTodo(state.todos, item);
+        if (error) {
+          results.push(error);
+          continue;
+        }
+        const oldText = todo.text;
+        const edited = editMarkdown(item.new_text, oldText);
+        if (edited.error) {
+          results.push(`FAIL: TODO ${todo.id} not edited: ${edited.error}`);
+          continue;
+        }
+        todo.text = edited.text;
+        results.push(`Edited: "${oldText}" → "${item.new_text}"`);
       }
-      const oldText = todo.text;
-      todo.text = restoreMarkdownImages(item.new_text, oldText);
-      results.push(`Edited: "${oldText}" → "${item.new_text}"`);
-    }
-    writeState(state, scope);
-    return textResponse(results.join("\n"));
+      return itemsResponse(results);
+    });
   },
 );
 
@@ -731,44 +849,42 @@ server.tool(
       .min(1)
       .describe("TODOs to move"),
   },
+  WRITE,
   async ({ scope = "project", items }) => {
-    await prepareScope(scope);
-    const state = readState(scope);
-    const results = [];
-    for (const item of items) {
-      const todo = findTodo(state.todos, item);
-      if (!todo) {
-        results.push(`FAIL: No TODO matching "${item.id || item.text_match}"`);
-        continue;
-      }
-      const oldGroupId = todo.groupId;
-      let newGroupId = "";
-      let targetName = "Ungrouped";
-      if (item.group_name) {
-        const group = state.groups.find(
-          (g) => g.name.toLowerCase() === item.group_name.toLowerCase(),
-        );
-        if (!group) {
-          results.push(`FAIL: Group "${item.group_name}" not found`);
+    return updateState(scope, (state) => {
+      const results = [];
+      for (const item of items) {
+        const { item: todo, error } = findTodo(state.todos, item);
+        if (error) {
+          results.push(error);
           continue;
         }
-        newGroupId = group.id;
-        targetName = group.name;
+        const oldGroupId = todo.groupId;
+        let newGroupId = "";
+        let targetName = "Ungrouped";
+        if (item.group_name) {
+          const group = findGroup(state, item.group_name);
+          if (!group) {
+            results.push(`FAIL: ${groupNotFound(state, item.group_name)}`);
+            continue;
+          }
+          newGroupId = group.id;
+          targetName = group.name;
+        }
+        const todosInTarget = state.todos.filter(
+          (t) =>
+            t.groupId === newGroupId &&
+            !t.done &&
+            !t.snoozedUntil &&
+            t.id !== todo.id,
+        );
+        todo.groupId = newGroupId;
+        todo.sortOrder = todosInTarget.length;
+        renumberGroup(state, oldGroupId);
+        results.push(`Moved: "${todo.text}" → ${targetName}`);
       }
-      const todosInTarget = state.todos.filter(
-        (t) =>
-          t.groupId === newGroupId &&
-          !t.done &&
-          !t.snoozedUntil &&
-          t.id !== todo.id,
-      );
-      todo.groupId = newGroupId;
-      todo.sortOrder = todosInTarget.length;
-      renumberGroup(state, oldGroupId);
-      results.push(`Moved: "${todo.text}" → ${targetName}`);
-    }
-    writeState(state, scope);
-    return textResponse(results.join("\n"));
+      return itemsResponse(results);
+    });
   },
 );
 
@@ -779,40 +895,43 @@ server.tool(
     scope: scopeSchema,
     until: z
       .union([z.number(), z.string()])
-      .describe("Wake time as epoch milliseconds or parseable date string"),
+      .describe(
+        "Wake time as epoch milliseconds or a date string. Times without a timezone are local; a date alone (YYYY-MM-DD) means the start of that day.",
+      ),
     items: z.array(todoRef).min(1).describe("TODOs to snooze"),
   },
+  WRITE,
   async ({ scope = "project", until, items }) => {
-    const timestamp =
-      typeof until === "number" ? until : new Date(until).getTime();
+    const timestamp = parseWakeTime(until);
     if (!Number.isFinite(timestamp) || timestamp <= Date.now()) {
-      return textResponse(`Invalid snooze time: ${until}`, true);
-    }
-    await prepareScope(scope);
-    const state = readState(scope);
-    const results = [];
-    for (const item of items) {
-      const todo = findTodo(
-        state.todos.filter((t) => !t.done),
-        item,
+      return textResponse(
+        `Invalid snooze time: ${until}. Use a future time.`,
+        true,
       );
-      if (!todo) {
-        results.push(
-          `FAIL: No active TODO matching "${item.id || item.text_match}"`,
+    }
+    return updateState(scope, (state) => {
+      const results = [];
+      for (const item of items) {
+        const { item: todo, error } = findTodo(
+          state.todos.filter((t) => !t.done),
+          item,
+          "active TODO",
         );
-        continue;
+        if (error) {
+          results.push(error);
+          continue;
+        }
+        todo.snoozedUntil = timestamp;
+        if (scope === "project" && state.currentTaskId === todo.id) {
+          state.currentTaskId = undefined;
+        }
+        renumberGroup(state, todo.groupId);
+        results.push(
+          `Snoozed: "${todo.text}" until ${new Date(timestamp).toLocaleString()}`,
+        );
       }
-      todo.snoozedUntil = timestamp;
-      if (scope === "project" && state.currentTaskId === todo.id) {
-        state.currentTaskId = undefined;
-      }
-      renumberGroup(state, todo.groupId);
-      results.push(
-        `Snoozed: "${todo.text}" until ${new Date(timestamp).toLocaleString()}`,
-      );
-    }
-    writeState(state, scope);
-    return textResponse(results.join("\n"));
+      return itemsResponse(results);
+    });
   },
 );
 
@@ -823,34 +942,33 @@ server.tool(
     scope: scopeSchema,
     items: z.array(todoRef).min(1).describe("TODOs to wake"),
   },
+  WRITE,
   async ({ scope = "project", items }) => {
-    await prepareScope(scope);
-    const state = readState(scope);
-    const results = [];
-    for (const item of items) {
-      const todo = findTodo(
-        state.todos.filter((t) => !t.done && t.snoozedUntil),
-        item,
-      );
-      if (!todo) {
-        results.push(
-          `FAIL: No snoozed TODO matching "${item.id || item.text_match}"`,
+    return updateState(scope, (state) => {
+      const results = [];
+      for (const item of items) {
+        const { item: todo, error } = findTodo(
+          state.todos.filter((t) => !t.done && t.snoozedUntil),
+          item,
+          "snoozed TODO",
         );
-        continue;
+        if (error) {
+          results.push(error);
+          continue;
+        }
+        todo.snoozedUntil = undefined;
+        const todosInGroup = state.todos.filter(
+          (t) =>
+            t.groupId === todo.groupId &&
+            !t.done &&
+            !t.snoozedUntil &&
+            t.id !== todo.id,
+        );
+        todo.sortOrder = todosInGroup.length;
+        results.push(`Woke: "${todo.text}"`);
       }
-      todo.snoozedUntil = undefined;
-      const todosInGroup = state.todos.filter(
-        (t) =>
-          t.groupId === todo.groupId &&
-          !t.done &&
-          !t.snoozedUntil &&
-          t.id !== todo.id,
-      );
-      todo.sortOrder = todosInGroup.length;
-      results.push(`Woke: "${todo.text}"`);
-    }
-    writeState(state, scope);
-    return textResponse(results.join("\n"));
+      return itemsResponse(results);
+    });
   },
 );
 
@@ -858,29 +976,25 @@ server.tool(
   "set_current_task",
   "Set or clear the user's current My Dev Notes task. Project scope only.",
   { id: z.string().nullable().describe("TODO id to pin, or null to clear") },
+  WRITE,
   async ({ id }) => {
-    await prepareScope("project");
-    const state = readState("project");
-    if (!id) {
-      state.currentTaskId = undefined;
-      writeState(state, "project");
-      return textResponse("Cleared current task.");
-    }
-    const todo = state.todos.find(
-      (t) =>
-        t.id === id &&
-        !t.done &&
-        (!t.snoozedUntil || t.snoozedUntil <= Date.now()),
-    );
-    if (!todo) {
-      return textResponse(
-        `No active, unsnoozed project TODO found with id "${id}".`,
-        true,
+    return updateState("project", (state) => {
+      if (!id) {
+        state.currentTaskId = undefined;
+        return textResponse("Cleared current task.");
+      }
+      const todo = state.todos.find(
+        (t) => t.id === id && !t.done && !t.snoozedUntil,
       );
-    }
-    state.currentTaskId = id;
-    writeState(state, "project");
-    return textResponse(`Current task: "${todo.text}"`);
+      if (!todo) {
+        return textResponse(
+          `No active, unsnoozed project TODO found with id "${id}".`,
+          true,
+        );
+      }
+      state.currentTaskId = id;
+      return textResponse(`Current task: "${todo.text}"`);
+    });
   },
 );
 
@@ -888,6 +1002,7 @@ server.tool(
   "get_current_task",
   "Get the user's current My Dev Notes task for this project.",
   {},
+  READ,
   async () => {
     await prepareScope("project");
     const state = readState("project");
@@ -910,6 +1025,7 @@ server.tool(
   "list_groups",
   "List the groups organizing the user's stored My Dev Notes TODOs/tasks.",
   { scope: scopeSchema },
+  READ,
   async ({ scope = "project" }) => {
     await prepareScope(scope);
     const state = readState(scope);
@@ -933,23 +1049,24 @@ server.tool(
   "add_group",
   "Create a group for organizing the user's stored My Dev Notes TODOs/tasks.",
   { scope: scopeSchema, name: z.string().describe("Group name") },
+  WRITE,
   async ({ scope = "project", name }) => {
-    await prepareScope(scope);
-    const state = readState(scope);
-    const exists = state.groups.find(
-      (g) => g.name.toLowerCase() === name.toLowerCase(),
-    );
-    if (exists) {
-      return textResponse(`Group "${name}" already exists.`, true);
+    if (!name.trim()) {
+      return textResponse("Group name is blank.", true);
     }
-    state.groups.push({
-      id: generateId(),
-      name,
-      sortOrder: state.groups.length,
-      collapsed: false,
+    return updateState(scope, (state) => {
+      const exists = findGroup(state, name);
+      if (exists) {
+        return textResponse(`Group "${name}" already exists.`, true);
+      }
+      state.groups.push({
+        id: generateId(),
+        name,
+        sortOrder: state.groups.length,
+        collapsed: false,
+      });
+      return textResponse(`Created group (${scope}): "${name}"`);
     });
-    writeState(state, scope);
-    return textResponse(`Created group (${scope}): "${name}"`);
   },
 );
 
@@ -961,25 +1078,26 @@ server.tool(
     old_name: z.string().describe("Current group name"),
     new_name: z.string().describe("New group name"),
   },
+  WRITE,
   async ({ scope = "project", old_name, new_name }) => {
-    await prepareScope(scope);
-    const state = readState(scope);
-    const group = state.groups.find(
-      (g) => g.name.toLowerCase() === old_name.toLowerCase(),
-    );
-    if (!group) {
-      return textResponse(`Group "${old_name}" not found.`, true);
+    if (!new_name.trim()) {
+      return textResponse("New group name is blank.", true);
     }
-    const conflict = state.groups.find(
-      (g) =>
-        g.name.toLowerCase() === new_name.toLowerCase() && g.id !== group.id,
-    );
-    if (conflict) {
-      return textResponse(`Group "${new_name}" already exists.`, true);
-    }
-    group.name = new_name;
-    writeState(state, scope);
-    return textResponse(`Renamed group: "${old_name}" → "${new_name}"`);
+    return updateState(scope, (state) => {
+      const group = findGroup(state, old_name);
+      if (!group) {
+        return textResponse(groupNotFound(state, old_name), true);
+      }
+      const conflict = state.groups.find(
+        (g) =>
+          g.name.toLowerCase() === new_name.toLowerCase() && g.id !== group.id,
+      );
+      if (conflict) {
+        return textResponse(`Group "${new_name}" already exists.`, true);
+      }
+      group.name = new_name;
+      return textResponse(`Renamed group: "${old_name}" → "${new_name}"`);
+    });
   },
 );
 
@@ -987,26 +1105,24 @@ server.tool(
   "delete_group",
   "Delete a My Dev Notes TODO/task group; its TODOs are moved to ungrouped.",
   { scope: scopeSchema, name: z.string().describe("Group name to delete") },
+  DESTRUCTIVE,
   async ({ scope = "project", name }) => {
-    await prepareScope(scope);
-    const state = readState(scope);
-    const group = state.groups.find(
-      (g) => g.name.toLowerCase() === name.toLowerCase(),
-    );
-    if (!group) {
-      return textResponse(`Group "${name}" not found.`, true);
-    }
-    const affected = state.todos.filter((t) => t.groupId === group.id);
-    for (const todo of affected) {
-      todo.groupId = "";
-    }
-    state.groups = state.groups.filter((g) => g.id !== group.id);
-    writeState(state, scope);
-    const msg =
-      affected.length > 0
-        ? `Deleted group "${name}". ${affected.length} TODO(s) moved to ungrouped.`
-        : `Deleted group "${name}".`;
-    return textResponse(msg);
+    return updateState(scope, (state) => {
+      const group = findGroup(state, name);
+      if (!group) {
+        return textResponse(groupNotFound(state, name), true);
+      }
+      const affected = state.todos.filter((t) => t.groupId === group.id);
+      for (const todo of affected) {
+        todo.groupId = "";
+      }
+      state.groups = state.groups.filter((g) => g.id !== group.id);
+      const msg =
+        affected.length > 0
+          ? `Deleted group "${name}". ${affected.length} TODO(s) moved to ungrouped.`
+          : `Deleted group "${name}".`;
+      return textResponse(msg);
+    });
   },
 );
 
@@ -1016,7 +1132,9 @@ const noteRef = z.object({
   content_match: z
     .string()
     .optional()
-    .describe("Text to match in note content (case-insensitive substring)"),
+    .describe(
+      "Text to match in note content (case-insensitive substring). Fails if several notes match.",
+    ),
   id: z
     .string()
     .optional()
@@ -1025,36 +1143,25 @@ const noteRef = z.object({
 
 server.tool(
   "list_notes",
-  "List the user's notes/scratch notes stored in My Dev Notes, with a short preview of each note. Use get_note to read full content.",
+  "List the user's notes/scratch notes stored in My Dev Notes, with a short preview of each note. Use get_note to read full content and images.",
   { scope: scopeSchema },
+  READ,
   async ({ scope = "project" }) => {
     await prepareScope(scope);
     const state = readState(scope);
-    const notes = (state.notes || []).sort((a, b) => a.sortOrder - b.sortOrder);
+    const notes = state.notes.sort((a, b) => a.sortOrder - b.sortOrder);
     if (notes.length === 0) {
       return textResponse(`No notes in ${scope} scope.`);
     }
-    const attachments = [];
     const lines = notes.map((n) => {
-      const firstAttachment = attachments.length;
-      const safeContent = extractMarkdownImages(n.content, attachments, {
-        sourceType: "note",
-        sourceId: n.id,
-      });
-      const preview =
-        safeContent.length > 80
-          ? safeContent.substring(0, 80) + "..."
-          : safeContent;
-      const oneLine = preview.replace(/\n/g, " ");
-      const attachmentIds = attachments
-        .slice(firstAttachment)
-        .map((attachment) => attachment.id);
-      const attachmentList = attachmentIds.length
-        ? ` [attachments: ${attachmentIds.join(", ")}]`
+      const attachments = [];
+      const safeContent = extractMarkdownImages(n.content, attachments);
+      const attachmentList = attachments.length
+        ? ` [attachments: ${attachments.map(({ id }) => id).join(", ")}]`
         : "";
-      return `  - ${oneLine}${attachmentList} (id: ${n.id})`;
+      return `  - ${preview(safeContent, 80)}${attachmentList} (id: ${n.id})`;
     });
-    return contentResponse(lines.join("\n"), attachments);
+    return textResponse(lines.join("\n"));
   },
 );
 
@@ -1065,28 +1172,25 @@ server.tool(
     scope: scopeSchema,
     items: z.array(noteRef).min(1).describe("Notes to read"),
   },
+  READ,
   async ({ scope = "project", items }) => {
     await prepareScope(scope);
     const state = readState(scope);
     const attachments = [];
     const results = [];
-    let found = 0;
     for (const item of items) {
-      const note = findNote(state.notes, item);
-      if (!note) {
-        results.push(
-          `FAIL: No note matching "${item.id || item.content_match}" in ${scope} scope`,
-        );
+      const { item: note, error } = findNote(state.notes, item);
+      if (error) {
+        results.push(error);
         continue;
       }
-      found += 1;
       const safeContent = extractMarkdownImages(note.content, attachments, {
         sourceType: "note",
         sourceId: note.id,
       });
       results.push(`Note (id: ${note.id}):\n${safeContent}`);
     }
-    return contentResponse(results.join("\n\n"), attachments, found === 0);
+    return itemsResponse(results, attachments, "\n\n");
   },
 );
 
@@ -1097,24 +1201,24 @@ server.tool(
     scope: scopeSchema,
     content: z.string().describe("The note content (supports markdown)"),
   },
+  WRITE,
   async ({ scope = "project", content }) => {
-    const normalized = normalizeNewlines(content);
-    await prepareScope(scope);
-    const state = readState(scope);
-    const newNote = {
-      id: generateId(),
-      content: normalized,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-      sortOrder: (state.notes || []).length,
-    };
-    state.notes.push(newNote);
-    writeState(state, scope);
-    const preview =
-      content.length > 60 ? content.substring(0, 60) + "..." : content;
-    return textResponse(
-      `Added note (${scope}): "${preview}" (id: ${newNote.id})`,
-    );
+    if (!content.trim()) {
+      return textResponse("Note content is blank.", true);
+    }
+    return updateState(scope, (state) => {
+      const newNote = {
+        id: generateId(),
+        content,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        sortOrder: state.notes.length,
+      };
+      state.notes.push(newNote);
+      return textResponse(
+        `Added note (${scope}): "${preview(content)}" (id: ${newNote.id})${addedImageWarning(content)}`,
+      );
+    });
   },
 );
 
@@ -1136,31 +1240,27 @@ server.tool(
       .min(1)
       .describe("Notes to edit"),
   },
+  DESTRUCTIVE,
   async ({ scope = "project", items }) => {
-    await prepareScope(scope);
-    const state = readState(scope);
-    const results = [];
-    for (const item of items) {
-      const note = findNote(state.notes || [], item);
-      if (!note) {
-        results.push(
-          `FAIL: No note matching "${item.id || item.content_match}"`,
-        );
-        continue;
+    return updateState(scope, (state) => {
+      const results = [];
+      for (const item of items) {
+        const { item: note, error } = findNote(state.notes, item);
+        if (error) {
+          results.push(error);
+          continue;
+        }
+        const edited = editMarkdown(item.new_content, note.content);
+        if (edited.error) {
+          results.push(`FAIL: Note ${note.id} not edited: ${edited.error}`);
+          continue;
+        }
+        note.content = edited.text;
+        note.updatedAt = Date.now();
+        results.push(`Edited note ${note.id}: "${preview(note.content)}"`);
       }
-      note.content = restoreMarkdownImages(
-        normalizeNewlines(item.new_content),
-        note.content,
-      );
-      note.updatedAt = Date.now();
-      const preview =
-        item.new_content.length > 60
-          ? item.new_content.substring(0, 60) + "..."
-          : item.new_content;
-      results.push(`Edited note ${note.id}: "${preview}"`);
-    }
-    writeState(state, scope);
-    return textResponse(results.join("\n"));
+      return itemsResponse(results);
+    });
   },
 );
 
@@ -1171,27 +1271,21 @@ server.tool(
     scope: scopeSchema,
     items: z.array(noteRef).min(1).describe("Notes to delete"),
   },
+  DESTRUCTIVE,
   async ({ scope = "project", items }) => {
-    await prepareScope(scope);
-    const state = readState(scope);
-    const results = [];
-    for (const item of items) {
-      const note = findNote(state.notes || [], item);
-      if (!note) {
-        results.push(
-          `FAIL: No note matching "${item.id || item.content_match}"`,
-        );
-        continue;
+    return updateState(scope, (state) => {
+      const results = [];
+      for (const item of items) {
+        const { item: note, error } = findNote(state.notes, item);
+        if (error) {
+          results.push(error);
+          continue;
+        }
+        state.notes = state.notes.filter((n) => n !== note);
+        results.push(`Deleted note: "${preview(note.content)}"`);
       }
-      state.notes = state.notes.filter((n) => n.id !== note.id);
-      const preview =
-        note.content.length > 60
-          ? note.content.substring(0, 60) + "..."
-          : note.content;
-      results.push(`Deleted note: "${preview}"`);
-    }
-    writeState(state, scope);
-    return textResponse(results.join("\n"));
+      return itemsResponse(results);
+    });
   },
 );
 
